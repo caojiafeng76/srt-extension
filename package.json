@@ -6,7 +6,8 @@
     "build": "bun tools/build.ts",
     "test": "bun test tests",
     "check": "tsc --noEmit",
-    "package": "bun run check && bun run test && bun run build && bun tools/package.ts"
+    "package": "bun run check && bun run test && bun run build && bun tools/package.ts",
+    "verify:release": "bun tools/verify-release.ts"
   },
   "devDependencies": {
     "@resvg/resvg-js": "^2.6.2",
