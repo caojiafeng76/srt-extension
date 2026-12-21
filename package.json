@@ -1,0 +1,19 @@
+{
+  "name": "shuangmu-youtube",
+  "version": "0.5.0",
+  "private": true,
+  "scripts": {
+    "build": "bun tools/build.ts",
+    "test": "bun test tests",
+    "check": "tsc --noEmit",
+    "package": "bun run check && bun run test && bun run build && bun tools/package.ts"
+  },
+  "devDependencies": {
+    "@resvg/resvg-js": "^2.6.2",
+    "@types/bun": "^1.5.0",
+    "@types/chrome": "^0.3.10",
+    "fflate": "^0.8.4",
+    "prettier": "^3.10.3",
+    "typescript": "^7.1.2"
+  }
+}

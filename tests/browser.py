@@ -1,0 +1,360 @@
+"""Isolated Chromium smoke test. Never contacts DeepSeek or uses a real API key."""
+from pathlib import Path
+import os, sys, tempfile
+from playwright.sync_api import sync_playwright
+
+root=Path(__file__).resolve().parents[1]
+(root/'.work').mkdir(exist_ok=True)
+build=Path(os.environ.get("EXTENSION_DIR",root/"dist")).resolve()
+profile=tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+sample='UF8uR6Z6KLc'
+mock="""() => {
+  self.calls=0
+  self.asrCalls=0
+  self.fetch=async(url,options)=>{
+    if(url==='https://api.deepseek.com/v1/tools/asr'){
+      const file=options.body.get('file')
+      if(file.type!=='audio/wav'||file.size>192044||file.size<300||options.headers.Authorization!=='Bearer sk-simulation-only')throw Error('ASR request')
+      const data=new Int16Array(await file.arrayBuffer(),44)
+      if(!data.some(v=>Math.abs(v)>100))throw Error('silence')
+      const id=++self.asrCalls
+      await new Promise(r=>setTimeout(r,self.asrDelay??100))
+      return Response.json({text:'Spoken line '+id,duration_ms:data.length/16})
+    }
+    if(url!=='https://api.deepseek.com/chat/completions')throw Error("unexpected destination")
+    const b=JSON.parse(options.body)
+    const {rows}=JSON.parse(b.messages[1].content)
+    self.calls++
+    if(self.statusCode)return new Response('',{status:self.statusCode})
+    const groups=[]
+    for(const row of rows){
+      if(row.text==='I’m looking')continue
+      groups.push({first:row.text==='forward to seeing you.'?row.id-1:row.id,last:row.id,zh:row.text==='forward to seeing you.'?'我很期待见到你。':'模拟翻译 '+row.id})
+    }
+    await new Promise(r=>setTimeout(r,self.delay??150))
+    return Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify({groups})}}]})
+  }
+}"""
+with sync_playwright() as p:
+    launch={}
+    if os.environ.get('CHROMIUM'):launch['executable_path']=os.environ['CHROMIUM']
+    def start():
+        return p.chromium.launch_persistent_context(profile.name,headless=True,locale="zh-CN",viewport={"width":1360,"height":850},
+        args=['--disable-extensions-except='+str(build),'--load-extension='+str(build),'--autoplay-policy=no-user-gesture-required','--host-resolver-rules=MAP api.deepseek.com ~NOTFOUND'],**launch)
+    ctx=start()
+    sw=ctx.service_workers[0] if ctx.service_workers else ctx.wait_for_event("serviceworker")
+    sw.evaluate(mock)
+    ext=sw.url.split('/')[2]
+    tab=ctx.pages[0]
+    popup=ctx.new_page()
+    popup.goto("chrome-extension://"+ext+"/popup.html")
+    popup.locator('#zhRange[min="10"]').wait_for(state='visible',timeout=8000)
+    popup.locator("#key").fill("sk-simulation-only")
+    popup.locator("#save").click()
+    popup.locator('#remove').wait_for(state='visible',timeout=8000)
+    assert popup.locator('#sample span').evaluate_all('els=>els.map(e=>getComputedStyle(e).fontSize)')==['20px','16px']
+    popup.locator("body").screenshot(path=str(root/'.work/popup.png'))
+    tab.bring_to_front()
+    tab.on("pageerror",lambda e: print('extension error',str(e)[:140]) if 'chrome-extension://' in str(e.stack) else None)
+    def info():
+        return sw.evaluate("""async ()=>{let [t]=await chrome.tabs.query({url:'https://www.youtube.com/*'});return await chrome.tabs.sendMessage(t.id,{type:'info'}).catch(()=>null)}""")
+    def wait_status():
+        last=None
+        for _ in range(85):
+            tab.wait_for_timeout(450)
+            if len(sys.argv)>1:
+                skip=tab.locator('#movie_player.ad-showing button.ytp-skip-ad-button').first
+                if skip.is_visible():
+                    try:skip.click(timeout=500)
+                    except Exception:pass
+            data=info()
+            if not data:continue
+            if last!=data['status']:
+                last=data['status']
+                print("state",data['id'],last,data['source'],data['count'],data['selected'],flush=True)
+            if last in ['chinese','read','none','language','format','auth','network','live','ready','choose','missing','off','speaking','audio']:return last
+        return last
+    def load(vid, immediate=False):
+        tab.goto('https://www.youtube.com/watch?v='+vid,wait_until='domcontentloaded',timeout=36000)
+        if len(sys.argv)==1:
+            sw.evaluate("""async()=>{let [tab]=await chrome.tabs.query({url:'https://www.youtube.com/*'})
+              await chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>{
+                const v=document.querySelector("video")
+                Object.defineProperties(v,{paused:{value:false},readyState:{value:4},currentTime:{get:()=>Number(v.dataset.time||10.5)}})
+              }})}""")
+        if immediate:return
+        status=wait_status()
+        if len(sys.argv)>1:
+            print(tab.evaluate("""()=>[document.querySelector('#movie_player video')?.currentTime,document.querySelector('#movie_player')?.classList.contains("ad-showing"),document.querySelector('.sm-translate')?.getBoundingClientRect().width,document.querySelector('.sm-layer')?.getBoundingClientRect().width,performance.getEntriesByType('resource').filter(e=>e.name.includes('/get_panel')).map(e=>e.decodedBodySize)]"""),flush=True)
+        print('result',status,'calls',sw.evaluate('self.calls'),flush=True)
+        return status
+    if len(sys.argv)>1:
+        for vid in sys.argv[1:]:
+            try:
+                status=load(vid)
+                if status in ['ready','speaking']:
+                    tab.locator('.sm-layer .zh').wait_for(state='visible',timeout=17000)
+                    print('button',tab.locator('.sm-translate').count(), 'translated',tab.locator('.sm-layer .zh').text_content(timeout=1400).startswith("模拟翻译"),'asr',sw.evaluate('self.asrCalls'),flush=True)
+            except Exception as exc:print(str(exc)[:180],flush=True)
+    else:
+        fixture="""<!DOCTYPE html><html><head><style>body{margin:0}#movie_player{position:relative;width:940px;height:530px;background:#b6d6d6}.ytp-right-controls{position:absolute;right:15px;bottom:10px}</style></head>
+        <body><div id="movie_player"><video class="html5-main-video"></video><div class="ytp-right-controls"><button class="ytp-subtitles-button">CC</button></div></div>
+        <script>
+        const video=document.querySelector("video"),movie=document.querySelector("#movie_player")
+        if(!/NNNNNNNNNNN|SSSSSSSSSS./.test(location.search))Object.defineProperties(video,{paused:{value:false},readyState:{value:4},currentTime:{value:10.5,writable:true}})
+        movie.getPlayerResponse=()=>{
+          const id=new URL(location.href).searchParams.get("v")
+          const lang=id==="YYYYYYYYYYY"?"zh":"en"
+          return {playabilityStatus:{status:'OK'},videoDetails:{videoId:id,isLive:id==="LLLLLLLLLLL"},captions:{playerCaptionsTracklistRenderer:{captionTracks:id==="NNNNNNNNNNN"&&!window.lateCC?[]:[{baseUrl:location.origin+"/api/timedtext?v="+id,languageCode:lang,kind:"asr",vssId:'a.'+lang}]}}}
+        }
+        const id=movie.getPlayerResponse().videoDetails.videoId
+        if(id==='NNNNNNNNNNN'||id.startsWith('SSSSSSSSSS')){
+          fetch('/test-tone.wav').then(r=>r.blob()).then(blob=>{
+            video.src=URL.createObjectURL(blob)
+            if(id.startsWith('SSSSSSSSSS')){
+              video.onpause=()=>{ video.dataset.stopped=performance.now() }
+              video.onplaying=()=>{if(video.dataset.stopped)video.dataset.wait=performance.now()-Number(video.dataset.stopped)}
+              video.currentTime=10.1
+            }
+            video.play()
+          })
+        }
+        if(id.startsWith("P")){
+          window.ytcfg={get:()=>"test"}
+          const tag="PAmodern_transcript_view",globalConfiguration={params:id}
+          const command=id.endsWith("1")?{showEngagementPanelEndpoint:{identifier:{tag},globalConfiguration}}:
+            {updateEngagementPanelContentCommand:{contentSourcePanelIdentifier:{tag},globalConfiguration}}
+          const el=document.createElement("ytd-video-description-transcript-section-renderer")
+          el.data={primaryButton:{buttonRenderer:{command:{commandExecutorCommand:{commands:[command]}}}}}
+          document.body.append(el)
+        }
+        </script></body></html>"""
+        import json
+        import io, math, struct, wave
+        audio=io.BytesIO()
+        with wave.open(audio,'wb') as wav:
+            wav.setparams((1,2,16000,0,'NONE','NONE'))
+            tone=b''.join(struct.pack('<h',int(12000*math.sin(i*math.pi/20))) for i in range(24000))
+            wav.writeframes((tone+bytes(25600))*16)
+        ctx.route('https://www.youtube.com/test-tone.wav',lambda r:r.fulfill(body=audio.getvalue(),content_type='audio/wav'))
+        cues=[(10000,1000,'I’m looking'),(11000,2000,'forward to seeing you.'),(15000,2000,'Yes!'),(1200000,4000,'Hello')]
+        data={"events":[{"tStartMs":t,"dDurationMs":d,"segs":[{"utf8":s}]} for t,d,s in cues]}
+        ctx.route('https://www.youtube.com/watch?*',lambda r:r.fulfill(body=fixture,content_type='text/html'))
+        ctx.route('https://www.youtube.com/api/timedtext*',lambda r:r.fulfill(body='' if '?v=P' in r.request.url else json.dumps(data),content_type='application/json'))
+        def panel(route):
+            body=route.request.post_data_json
+            assert body['context']['client']['hl']=='en'
+            endpoint={'videoId':body['params'],'startTimeSeconds':10.25}
+            item={'transcriptSegmentViewModel':{'simpleText':'How are you?'}}
+            route.fulfill(json={'macroMarkersPanelItemViewModel':{
+                'onTap':{'innertubeCommand':{'watchEndpoint':endpoint}},
+                'item':{'timelineItemViewModel':{'contentItems':[item]}}}})
+        ctx.route('https://www.youtube.com/youtubei/v1/get_panel',panel)
+        assert load(sample)=='ready'
+        zh=tab.locator('.sm-layer .zh')
+        assert zh.text_content()=='我很期待见到你。'
+        assert tab.locator('.sm-layer .orig').text_content()=='I’m looking forward to seeing you.'
+        def subtitle_sizes():
+            return [tab.locator('.sm-layer .'+cls).evaluate('e=>parseFloat(getComputedStyle(e).fontSize)') for cls in ('zh','orig')]
+        assert subtitle_sizes()==[20,16]
+        tab.locator('#movie_player').screenshot(path=str(root/'.work/overlay.png'))
+        def check_sizes(cn,en):
+            for _ in range(30):
+                if subtitle_sizes()==[cn,en]: break
+                tab.wait_for_timeout(50)
+            assert subtitle_sizes()==[cn,en]
+            assert popup.locator('#sample span').evaluate_all('els=>els.map(e=>parseFloat(getComputedStyle(e).fontSize))')==[cn,en]
+            for prefix,sz in [('zh',cn),('original',en)]:
+                for suffix in ('Range','Size'):
+                    assert popup.locator('#'+prefix+suffix).input_value()==str(sz)
+        def check_colors(cn,en):
+            expected=[f"rgb({int(c[1:3],16)}, {int(c[3:5],16)}, {int(c[5:7],16)})" for c in (cn,en)]
+            for _ in range(30):
+                actual=[tab.locator('.sm-layer .'+cls).evaluate('e=>getComputedStyle(e).color') for cls in ('zh','orig')]
+                if actual==expected:break
+                tab.wait_for_timeout(50)
+            assert actual==expected,actual
+            assert popup.locator('#sample span').evaluate_all('els=>els.map(e=>getComputedStyle(e).color)')==expected
+            for prefix,color in [('zh',cn),('original',en)]:
+                for suffix in ('Color','Hex'):
+                    assert popup.locator('#'+prefix+suffix).input_value()==color
+        check_colors('#719ea0','#f2f6fa')
+        popup.locator('#zhHex').fill('FFC100')
+        popup.locator('#zhHex').press('Enter')
+        check_colors('#ffc100','#f2f6fa')
+        popup.locator('#originalColor').fill('#abcdee')
+        check_colors('#ffc100','#abcdee')
+        popup.locator('#originalHex').fill('#abc')
+        popup.locator('#originalHex').press('Enter')
+        check_colors('#ffc100','#abcdee')
+        popup.locator('#zhSize').fill('23')
+        check_sizes(23,16)
+        popup.locator('#originalRange').press('ArrowLeft')
+        check_sizes(23,15)
+        popup.locator('#originalSize').fill('99')
+        popup.locator('#originalSize').press('Enter')
+        check_sizes(23,15)
+        popup.reload()
+        popup.locator('#remove').wait_for(state='visible')
+        check_sizes(23,15)
+        for mode in ('original','only','zh'):
+            popup.locator('[data-mode='+mode+']').click()
+            tab.wait_for_timeout(220)
+            check_colors('#ffc100','#abcdee')
+            assert subtitle_sizes()==[23,15]
+            assert tab.locator('.sm-layer .orig').is_visible()==(mode!='only')
+            assert zh.evaluate("e=>e.parentElement.firstChild.className")==('orig' if mode=='original' else 'zh')
+        popup.locator('#resetColors').click()
+        check_colors('#719ea0','#f2f6fa')
+        check_sizes(23,15)
+        popup.locator('#zhColor').fill('#aabbcc')
+        popup.locator('#originalHex').fill('#ffffff')
+        popup.locator('#resetFonts').click()
+        check_colors('#aabbcc','#ffffff')
+        check_sizes(20,16)
+        assert sw.evaluate('self.calls')==1
+        for t,expected in [(13,'MISSING'),(1201,'模拟翻译 3'),(11,'我很期待见到你。')]:
+            tab.evaluate("t=>{video.dataset.time=t;video.dispatchEvent(new Event('seeking'));video.dispatchEvent(new Event('seeked'))}",t)
+            tab.wait_for_timeout(480)
+            assert (zh.text_content() or 'MISSING')==expected
+        assert sw.evaluate('self.calls')==2
+        tab.locator('.sm-translate').click()
+        assert not zh.is_visible()
+        tab.locator('.sm-translate').click()
+        assert wait_status()=='ready' and sw.evaluate('self.calls')==2
+        assert load('YYYYYYYYYYY')=='chinese'
+        assert popup.locator('#asr').is_checked()
+        popup.locator('#asr').uncheck()
+        assert load('NNNNNNNNNNN')=='none'
+        assert sw.evaluate('self.calls')==2 and sw.evaluate('self.asrCalls')==0
+        sw.evaluate('self.delay=1250')
+        load('AAAAAAAAAAA',immediate=True)
+        for _ in range(30):
+            if sw.evaluate('self.calls')==3:break
+            tab.wait_for_timeout(100)
+        assert sw.evaluate('self.calls')==3
+        assert tab.locator('.sm-layer .orig').text_content()=='I’m looking'
+        sw.evaluate('self.delay=100')
+        tab.evaluate("""()=>{video.dataset.time=1201;video.playbackRate=2;
+            video.dispatchEvent(new Event('seeking'));video.dispatchEvent(new Event('seeked'))}""")
+        tab.wait_for_timeout(550)
+        assert zh.text_content()=='模拟翻译 3'
+        tab.wait_for_timeout(1000)
+        assert zh.text_content()=='模拟翻译 3'
+        assert sw.evaluate('self.calls')==4
+        popup.locator('#zhRange').press('ArrowDown')
+        popup.locator('#originalSize').fill('18')
+        check_sizes(19,18)
+        tab.evaluate("()=>movie.requestFullscreen()")
+        assert zh.is_visible()
+        assert subtitle_sizes()==[19,18]
+        check_colors('#aabbcc','#ffffff')
+        tab.evaluate("()=>document.exitFullscreen()")
+        for vid,status in [('YYYYYYYYYYY','chinese'),('LLLLLLLLLLL','live'),(sample,'ready')]:
+            tab.evaluate("""v=>{history.pushState({},'', '/watch?v='+v);
+                video.dataset.time=11;document.dispatchEvent(new Event('yt-navigate-finish'))}""",vid)
+            assert wait_status()==status and info()['id']==vid
+            assert tab.locator('.sm-translate').count()==tab.locator('.sm-layer').count()==1
+        assert sw.evaluate('self.calls')==4
+        check_sizes(19,18)
+        for vid in ['PPPPPPPPPP1','PPPPPPPPPP2']:
+            assert load(vid)=='ready' and info()['source']=='转写文稿'
+            assert tab.locator('.sm-layer .orig').text_content()=='How are you?'
+        popup.locator('#asr').check()
+        assert sw.evaluate('self.asrCalls')==0 and sw.evaluate('self.calls')==6
+        # Use a real HTMLMediaElement and decoded PCM, not the fixture playback clock.
+        tab.goto('https://www.youtube.com/watch?v=NNNNNNNNNNN',wait_until='domcontentloaded')
+        assert wait_status()=='speaking'
+        assert tab.locator('.sm-layer .orig').text_content()=='Spoken line 1'
+        assert zh.text_content()=='模拟翻译 0'
+        assert sw.evaluate('self.asrCalls')==1
+        sw.evaluate('self.asrDelay=2400')
+        for _ in range(55):
+            if sw.evaluate('self.asrCalls')==2:break
+            tab.wait_for_timeout(100)
+        assert sw.evaluate('self.asrCalls')==2
+        tab.evaluate('video.currentTime=16;video.pause()')
+        tab.wait_for_timeout(2700)
+        assert not zh.is_visible() and sw.evaluate('self.calls')==7
+        tab.evaluate('video.play()')
+        sw.evaluate('self.asrDelay=100')
+        assert wait_status()=='speaking'
+        assert tab.locator('.sm-layer .orig').text_content()=='Spoken line 3'
+        popup.locator('#asr').uncheck()
+        assert wait_status()=='none'
+        tab.wait_for_timeout(2500)
+        assert sw.evaluate('self.asrCalls')==3 and not zh.is_visible()
+        # Keep ad audio out. If captions arrive after listening starts, recheck before uploading.
+        tab.evaluate("movie.classList.add('ad-showing')")
+        popup.locator('#asr').check()
+        tab.wait_for_timeout(2700)
+        assert sw.evaluate('self.asrCalls')==3
+        tab.evaluate("movie.classList.remove('ad-showing')")
+        for _ in range(80):
+            if info()['status']=='listening':break
+            tab.wait_for_timeout(50)
+        assert info()['status']=='listening'
+        tab.evaluate("window.lateCC=true")
+        for _ in range(70):
+            if info()['source']=='字幕轨':break
+            tab.wait_for_timeout(100)
+        assert info()['source']=='字幕轨'
+        assert sw.evaluate('self.asrCalls')==3
+        assert popup.locator('#sync').is_checked()
+        for variant,delay in [('1',950),('2',7600),('3',1800),('4',1000)]:
+            sw.evaluate('ms=>self.delay=ms',delay)
+            if variant=='4':popup.locator('#sync').uncheck()
+            tab.goto('https://www.youtube.com/watch?v=SSSSSSSSSS'+variant,wait_until='domcontentloaded')
+            if variant=='4':
+                assert wait_status()=='ready'
+                assert not tab.evaluate('video.dataset.stopped')
+                popup.locator('#sync').check()
+                break
+            for _ in range(80):
+                if (info() or {}).get('status')=='syncing':break
+                tab.wait_for_timeout(40)
+            assert tab.evaluate('video.paused') and info()['status']=='syncing'
+            if variant=='3':
+                tab.evaluate('video.play()')
+                tab.wait_for_timeout(180)
+                tab.evaluate('video.pause()')
+                assert wait_status()=='ready'
+                assert tab.evaluate('video.paused')
+                continue
+            for _ in range(160):
+                if tab.evaluate('video.dataset.wait'):break
+                tab.wait_for_timeout(50)
+            held=float(tab.evaluate('video.dataset.wait'))
+            print('startup wait ms',held,flush=True)
+            assert (700<held<3000 if variant=='1' else 5800<held<7200)
+            assert not tab.evaluate('video.paused')
+            if variant=='1':assert zh.text_content()=='我很期待见到你。'
+        sw.evaluate('self.delay=100')
+        total=sw.evaluate('self.calls')
+        sw.evaluate('self.statusCode=401')
+        assert load('BBBBBBBBBBB')=='auth'
+        assert load('CCCCCCCCCCC')=='auth'
+        assert sw.evaluate('self.calls')==total+1
+        popup.once('dialog',lambda dialog:dialog.accept())
+        popup.locator('#remove').click()
+        assert wait_status()=='missing'
+        assert load('DDDDDDDDDDD')=='missing' and sw.evaluate('self.calls')==total+1
+        assert not sw.evaluate("async()=>!!(await chrome.storage.local.get('key')).key")
+        tab.close()
+        popup.locator("#key").fill("sk-simulation-only")
+        popup.locator("#save").click()
+        popup.locator("#remove").wait_for(state='visible')
+        ctx.close()
+        ctx=start()
+        popup=ctx.pages[0]
+        popup.goto("chrome-extension://"+ext+"/popup.html")
+        popup.locator("#remove").wait_for(state='visible',timeout=4000)
+        assert popup.locator("#key").input_value()==''
+        assert popup.locator('#zhSize').input_value()=='19'
+        assert popup.locator('#originalSize').input_value()=='18'
+        assert popup.locator('#zhHex').input_value()=='#aabbcc'
+        assert popup.locator('#originalHex').input_value()=='#ffffff'
+        assert popup.evaluate("async()=>Object.keys(await chrome.storage.session.get(null)).length===0")
+        print("smoke OK",flush=True)
+    ctx.close()
+profile.cleanup()

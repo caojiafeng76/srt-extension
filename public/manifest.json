@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "双幕 · YouTube 字幕翻译",
+  "version": "0.5.0",
+  "minimum_chrome_version": "120",
+  "description": "使用自己的 DeepSeek 密钥翻译 YouTube 字幕。无字幕时可自动分段识别视频音频，生成双语字幕。",
+  "permissions": ["storage", "scripting"],
+  "host_permissions": ["https://www.youtube.com/*", "https://api.deepseek.com/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["preload.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    { "matches": ["https://www.youtube.com/*"], "js": ["player.js"], "run_at": "document_start" }
+  ],
+  "action": { "default_title": "双幕 · 字幕设置", "default_popup": "popup.html" },
+  "icons": { "16": "16.png", "32": "32.png", "48": "48.png", "128": "128.png" }
+}

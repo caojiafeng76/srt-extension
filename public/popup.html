@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>双幕 · 字幕设置</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <img width="32" height="32" src="32.png" alt="" />
+      <h1>双幕</h1>
+      <span>YouTube 字幕翻译</span
+      ><label class="switch">自动翻译<input type="checkbox" id="auto" checked /></label>
+    </header>
+    <main>
+      <div class="poster">
+        <svg class="scene" aria-hidden="true" viewBox="0 0 800 390" preserveAspectRatio="xMidYMid slice">
+          <defs>
+            <linearGradient id="cc-sky" x2="0" y2="1">
+              <stop stop-color="#406c8d" />
+              <stop offset=".28" stop-color="#e9ac91" />
+              <stop offset=".5" stop-color="#ffe4ae" />
+              <stop offset="1" stop-color="#f8d4ac" />
+            </linearGradient>
+            <linearGradient id="cc-sea" x2=".18" y2="1">
+              <stop stop-color="#70a3ac" />
+              <stop offset=".4" stop-color="#3e778b" />
+              <stop offset="1" stop-color="#102c46" />
+            </linearGradient>
+            <radialGradient id="cc-sun">
+              <stop stop-color="#fff6ca" stop-opacity=".96" />
+              <stop offset="1" stop-color="#ffe897" stop-opacity="0" />
+            </radialGradient>
+          </defs>
+          <path fill="url(#cc-sky)" d="M0 0H800V390H0Z" />
+          <circle cx="558" cy="115" r="134" fill="url(#cc-sun)" />
+          <circle cx="558" cy="115" r="32" fill="#fff7d7" />
+          <path
+            fill="#fcd8b5"
+            opacity=".61"
+            d="M0 72L93 65l12 5 86 3-50 2L0 76M313 87l71-11 70 8 41 3M551 49l86-10 58 4 105-3v9M624 117l92-9 84 5v7"
+          />
+          <path
+            fill="#9a8692"
+            d="M0 148L90 99l73 11 36-12 80 12 78 30 37-5 69 18 61 8 110-9 61-26 105 7v95H0Z"
+          />
+          <path
+            fill="#646d83"
+            d="M0 77L58 98l39-8 68 28 62 12 49 21 71 5 62 20 118 15-527 26ZM800 89l-85 34-36 27-90 27-26 21 237 10Z"
+          />
+          <path fill="url(#cc-sea)" d="M0 187H800V390H0Z" />
+          <path
+            fill="#36536a"
+            d="M0 107l66 14 50 30 97 21 13 6 81 7 34 7-341 17ZM800 123l-71 23-24 28-78 18 173 8Z"
+          />
+          <path
+            fill="#1a394d"
+            d="M0 142l79 23 32 27 62 11 21 14-69 3-65-6-60 2ZM800 158l-57 26-28 10-37 8 122 8"
+          />
+          <path
+            fill="#ffe4ac"
+            opacity=".78"
+            d="M525 188h62l-15 3-37 1 43 3-46 2-21-2 33-2ZM527 201l73-1-11 3-74 1ZM506 211l65-4 30 2-67 4ZM526 219l62-2 34 4-86 1ZM483 229l89-3 29 3-88 4ZM529 244l86-4-2 4-81 4Z"
+          />
+          <g fill="none" stroke="#dfddcc" opacity=".54" stroke-width="1.5">
+            <path
+              d="M68 247h156m-55-19h152m-19-19h112m-47-10h62m163 21h85m-102 17h135M40 256h70m100 7h133m215 12h160M362 225h61m-48 19h58m46 8h42"
+            />
+          </g>
+          <g transform="translate(220 101)">
+            <path
+              fill="#2c3e50"
+              d="M-15 77l6-7 2-38V11H8v21l3 39 9 8ZM-12 10L0 0l11 10ZM-13 22h26v4h-26Z"
+            />
+            <path fill="#ffe8b9" d="M-4 12h9v9h-9Z" />
+            <path fill="#ecd2b2" d="M-7 28h10l2 44H-9Z" />
+            <path fill="#ce6045" d="M-8 39h17v9H-8Z" />
+            <path fill="#2b4857" d="M-68 87l41-16 33-3 29 11 26 1 14 12-119 2Z" />
+          </g>
+          <g fill="none" stroke="#394151" stroke-width="2.2" stroke-linecap="round">
+            <path d="M350 69q8 0 12 7 4-8 13-8m-48 18q6 0 9 4 4-5 8-5m50-30q5 0 7 4 4-5 8-5" />
+          </g>
+          <path
+            fill="#102d40"
+            d="M0 249l64 23 39 37 62-3 85 49 150 35H0ZM800 225l-39 37-30 4-31 31-62 18-8 40-122 35h292Z"
+          />
+        </svg>
+        <div id="sample">
+          <span class="cn">我很期待见到你。</span
+          ><span class="en">I’m looking forward to seeing you.</span>
+        </div>
+      </div>
+      <div class="modes" role="group" aria-label="字幕模式">
+        <button data-mode="zh" aria-pressed="true">中文在上</button
+        ><button data-mode="original" aria-pressed="false">原文在上</button
+        ><button data-mode="only" aria-pressed="false">仅中文</button>
+      </div>
+      <div class="fonts" role="group" aria-label="字幕字号与颜色">
+        <div class="bar">
+          字号与颜色<button id="resetFonts" type="button">恢复默认字号</button
+          ><button id="resetColors" type="button">恢复默认颜色</button>
+        </div>
+        <div class="font-row">
+          <label for="zhRange">中文</label>
+          <input type="range" id="zhRange" aria-label="中文字号" />
+          <label class="pixels"><input type="number" id="zhSize" aria-label="中文字号数值" />px</label>
+          <div class="color-field">
+            <input
+              type="color"
+              id="zhColor"
+              value="#719ea0"
+              aria-label="选择中文颜色"
+              title="选择中文颜色"
+            />
+            <input
+              type="text"
+              id="zhHex"
+              aria-label="中文颜色十六进制值"
+              spellcheck="false"
+              autocomplete="off"
+              pattern="#?[a-fA-F0-9]{6}"
+            />
+          </div>
+        </div>
+        <div class="font-row">
+          <label for="originalRange">英文</label>
+          <input type="range" id="originalRange" aria-label="英文原文字号" />
+          <label class="pixels"
+            ><input type="number" id="originalSize" aria-label="英文原文字号数值" />px</label
+          >
+          <div class="color-field">
+            <input
+              type="color"
+              id="originalColor"
+              value="#f2f6fa"
+              aria-label="选择英文颜色"
+              title="选择英文颜色"
+            />
+            <input
+              type="text"
+              id="originalHex"
+              aria-label="英文颜色十六进制值"
+              spellcheck="false"
+              autocomplete="off"
+              pattern="#?[a-fA-F0-9]{6}"
+            />
+          </div>
+        </div>
+      </div>
+      <section>
+        <label class="speech-switch"
+          >播放前等字幕（最多 6 秒）<input id="sync" type="checkbox" checked
+        /></label>
+        <label class="speech-switch"
+          >无字幕时自动识别语音<input id="asr" type="checkbox" checked
+        /></label>
+        <div class="now">
+          <i></i><b id="status">打开 YouTube 视频即可使用</b><button id="toggle" hidden>关闭</button>
+        </div>
+        <label id="trackRow" hidden>原字幕<select id="track"></select></label>
+        <small id="details"></small>
+      </section>
+      <form>
+        <div class="bar">
+          <label for="key">DeepSeek API Key</label
+          ><button type="button" id="remove" hidden>删除密钥</button>
+        </div>
+        <div class="row">
+          <input
+            id="key"
+            type="password"
+            autocomplete="off"
+            spellcheck="false"
+            maxlength="256"
+            placeholder="输入 sk- 开头的密钥"
+            required
+          /><button id="save">保存</button>
+        </div>
+        <p>密钥在本机未加密保存。启用后，字幕与上下文发往 DeepSeek，按用量计费。无字幕时默认分段上传视频音频，另按时长计费，可在上方关闭。</p>
+      </form>
+      <footer>
+        <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener noreferrer"
+          >获取密钥 ↗</a
+        ><a href="https://github.com/caojiafeng76/srt-extension/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私政策</a><span role="status" id="result"></span><button id="clear">清除译文缓存</button>
+      </footer>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

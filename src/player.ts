@@ -1,0 +1,466 @@
+import {
+  choose,
+  clean,
+  parseJson3,
+  errors,
+  isChinese,
+  joinText,
+  makeBatch,
+  locate,
+  deferTail,
+  type Track,
+  type Cue,
+  type Mode,
+  type Group,
+  type Batch,
+} from './core'
+import { display } from './display'
+import { defaultFonts, type Fonts } from './fonts'
+import { Speech, type Hooks } from './speech'
+import { Ahead } from './ahead'
+import { SubtitleWait } from './wait'
+
+interface Pref {
+  auto: boolean
+  mode: Mode
+  keySet: boolean
+  asr: boolean
+  sync: boolean
+  fonts: Fonts
+}
+async function send(message: object) {
+  try {
+    return await chrome.runtime.sendMessage(message)
+  } catch {
+    return { error: 'read' }
+  }
+}
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+let pref: Pref = { auto: false, mode: 'zh', keySet: false, fonts: defaultFonts, asr: true, sync: true }
+function bufferSetting(enabled = pref.auto) {
+  window.dispatchEvent(
+    new CustomEvent('sm-ahead-setting', { detail: enabled && pref.keySet && pref.asr && pref.sync }),
+  )
+}
+let current: Playback | undefined
+let loaded = false
+function watchId() {
+  const u = new URL(location.href)
+  return u.pathname === '/watch' ? u.searchParams.get('v') || '' : ''
+}
+
+class Playback {
+  ui: ReturnType<typeof display>
+  enabled = pref.auto
+  tracks: Track[] = []
+  selected = ''
+  source = ''
+  status = 'idle'
+  token = crypto.randomUUID()
+  loading = false
+  started = false
+  cues: Cue[] = []
+  batches: Batch[] = []
+  owner: number[] = []
+  results = new Map<number, Group>()
+  failed = new Set<number>()
+  pending = -1
+  fill = true
+  backoff = 0
+  retries = 0
+  disposed = false
+  notice = false
+  speech?: Speech | Ahead
+  wait: SubtitleWait
+  constructor(
+    public id: string,
+    public player: HTMLElement,
+    public video: HTMLVideoElement,
+  ) {
+    this.ui = display(player, () => this.toggle())
+    this.ui.setFonts(pref.fonts)
+    this.wait = new SubtitleWait(
+      video,
+      () => this.valid && !this.ad && this.player.isConnected && this.video.isConnected,
+      (text) => this.ui.message(text),
+    )
+    bufferSetting(this.enabled)
+    video.addEventListener('seeking', this.seek)
+    video.addEventListener('seeked', this.resume)
+  }
+  get valid() {
+    return !this.disposed && this.id === watchId()
+  }
+  get label() {
+    if (this.wait.holding) return 'syncing'
+    return this.enabled ? (!pref.keySet ? 'missing' : this.status) : 'off'
+  }
+  tell(code: string) {
+    this.wait.finish()
+    this.status = code
+    this.ui.message(errors[code] || '字幕暂不可用')
+  }
+  cancel() {
+    if (this.pending !== -1 || this.speech) void send({ type: 'stop', token: this.token })
+    this.speech?.close()
+    this.speech = undefined
+    this.pending = -1
+    this.token = crypto.randomUUID()
+    this.fill = true
+    this.retries = 0
+    this.backoff = 0
+  }
+  seek = () => {
+    this.wait.reset()
+    if (this.speech) this.reset()
+    if (this.pending >= 0) this.cancel()
+    this.ui.render('', '', pref.mode, this.cues.length > 0 && this.enabled)
+    this.fill = true
+  }
+  resume = () => {
+    this.tick()
+  }
+  reset() {
+    this.wait.reset()
+    this.cancel()
+    this.loading = false
+    this.status = 'idle'
+    this.started = false
+    this.cues = []
+    this.batches = []
+    this.owner = []
+    this.results.clear()
+    this.failed.clear()
+    this.source = ''
+    this.notice = false
+    this.ui.render('', '', pref.mode, false)
+    this.ui.message('')
+  }
+  dispose() {
+    this.wait.dispose()
+    this.disposed = true
+    this.cancel()
+    this.video.removeEventListener('seeking', this.seek)
+    this.video.removeEventListener('seeked', this.resume)
+    this.ui.remove()
+  }
+  toggle(force?: boolean) {
+    this.enabled = force ?? !this.enabled
+    bufferSetting(this.enabled)
+    this.reset()
+    if (!this.enabled) this.tell('off')
+    else if (!pref.keySet) this.tell('missing')
+    else this.started = true
+    this.tick()
+  }
+  get ad() {
+    return (
+      this.player.classList.contains('ad-showing') || this.player.classList.contains('ad-interrupting')
+    )
+  }
+  startSpeech(lang: string) {
+    const token = this.token
+    this.source = 'DeepSeek 语音识别'
+    const hooks: Hooks = {
+      valid: () =>
+        this.valid &&
+        this.token === token &&
+        this.enabled &&
+        pref.asr &&
+        !this.ad &&
+        !this.video.seeking,
+      request: (payload) => send({ ...payload, id: this.id, token }),
+      error: (code) => {
+        if (this.token !== token) return
+        this.reset()
+        if (code !== 'recheck') this.tell(code)
+      },
+    }
+    const realtime = () => {
+      this.speech?.close()
+      this.wait.finish()
+      this.speech = new Speech(this.video, hooks, lang)
+      this.source = '语音识别（实时）'
+      this.tell('realtime')
+    }
+    if (
+      pref.sync &&
+      this.video.currentSrc.startsWith('blob:') &&
+      !this.video.mediaKeys &&
+      !this.video.srcObject
+    ) {
+      this.source = '语音识别（预读）'
+      this.speech = new Ahead(this.video, hooks, lang, realtime)
+    } else this.speech = new Speech(this.video, hooks, lang)
+    this.tell('listening')
+    this.notice = true
+  }
+  async load() {
+    this.loading = true
+    this.status = 'loading'
+    const token = this.token
+    try {
+      let meta: any
+      for (let i = 0; i < 6; i++) {
+        meta = await send({ type: 'source', id: this.id })
+        if (!this.valid || this.token !== token) return
+        if (
+          meta.error !== 'loading' &&
+          meta.error !== 'read' &&
+          (meta.error || meta.tracks?.length || (pref.asr && meta.canListen) || i >= 2)
+        )
+          break
+        await sleep(600)
+        if (!this.valid || this.token !== token) return
+      }
+      if (meta.error) return this.tell(meta.error === 'loading' ? 'read' : meta.error)
+      this.tracks = meta.tracks
+      const auto = choose(this.tracks, meta.lang)
+      if (auto === 'chinese') return this.tell(auto)
+      if (auto === 'none' && pref.asr) {
+        if (!meta.canListen) return this.tell('read')
+        return this.startSpeech(meta.lang)
+      }
+      const target = this.tracks.find((t) => t.id === (this.selected || auto))
+      if (!target) return this.tell(this.selected ? 'read' : auto)
+      this.selected = target.id
+      if (isChinese(target.lang)) return this.tell('chinese')
+      if (pref.sync) this.wait.begin()
+      const data = await send({ type: 'source', id: this.id, track: target.id })
+      if (!this.valid || this.token !== token) return
+      if (data.error) return this.tell(data.error)
+      const cues = data.events ? parseJson3(data.events) : clean(data.cues || [])
+      if (!cues.length) return this.tell('read')
+      this.cues = cues
+      this.source = data.source
+      let i = 0
+      while (i < cues.length) {
+        const batch = makeBatch(cues, i, target.lang, i === 0 ? 10 : 22)
+        const index = this.batches.push(batch) - 1
+        for (const row of batch.rows) this.owner[row.id] = index
+        i += batch.rows.length
+      }
+      this.status = 'waiting'
+    } catch {
+      if (this.valid && token === this.token) this.tell('read')
+    } finally {
+      if (this.token === token) this.loading = false
+    }
+  }
+  async request(index: number) {
+    const batch = this.batches[index]
+    const token = this.token
+    this.pending = index
+    const first = batch.rows[0].id
+    const previous = [...new Set([this.results.get(first - 2), this.results.get(first - 1)])]
+      .filter(Boolean)
+      .map((g) => g!.zh)
+    const answer = await send({
+      type: 'translate',
+      id: this.id,
+      track: this.selected,
+      token,
+      batch,
+      previous,
+    })
+    if (!this.valid || token !== this.token) return
+    this.pending = -1
+    const error = answer.error
+    if (error) {
+      if (['auth', 'funds', 'missing'].includes(error)) {
+        this.reset()
+        this.tell(error)
+        return
+      }
+      if (error === 'format') {
+        this.failed.add(index)
+        this.tell('format')
+      } else {
+        this.backoff = Date.now() + (error === 'rate' ? 12000 : 3000)
+        if (++this.retries >= 3) this.backoff = Infinity
+        this.tell(error === 'rate' ? 'rate' : 'network')
+      }
+      return
+    }
+    this.backoff = this.retries = 0
+    const groups: Group[] = answer.groups
+    const next = this.batches[index + 1]
+    const carry =
+      next && !this.results.has(next.rows[0].id) && !this.failed.has(index + 1)
+        ? deferTail(this.cues, groups, batch, next, locate(this.cues, this.video.currentTime))
+        : undefined
+    if (carry) {
+      this.batches[index] = carry.left
+      this.batches[index + 1] = carry.right
+      groups.pop()
+      this.owner.fill(index + 1, carry.last.first, carry.last.last + 1)
+    }
+    for (const g of groups) {
+      for (let k = g.first; k <= g.last; k++) this.results.set(k, g)
+    }
+    this.status = 'ready'
+  }
+  pump(i: number, time: number) {
+    if (
+      i >= this.cues.length ||
+      this.pending !== -1 ||
+      Date.now() < this.backoff ||
+      (this.video.paused && !this.wait.holding) ||
+      this.video.ended
+    )
+      return
+    let j = this.owner[i]
+    while (
+      j < this.batches.length &&
+      (this.failed.has(j) || this.results.has(this.batches[j].rows[0].id))
+    )
+      j++
+    if (j === this.batches.length) return
+    const ahead = this.cues[this.batches[j].rows[0].id].start - time
+    if (ahead <= 20) this.fill = true
+    if (ahead > 60) this.fill = false
+    if (this.fill) void this.request(j)
+  }
+  tick() {
+    if (!this.valid) return
+    const { player, video } = this
+    const ad = this.ad
+    this.ui.mount(this.enabled, errors[this.label] || '', !player.classList.contains('ytp-autohide'))
+    if (!this.enabled || !pref.keySet) return
+    if (ad || video.seeking || (video.ended && !this.speech)) {
+      if (ad || video.ended) this.wait.finish(false)
+      if (this.speech) this.reset()
+      this.ui.render('', '', pref.mode, false)
+      return
+    }
+    if (!video.paused && video.readyState >= 2) this.started = true
+    if (!this.started) return
+    if (this.speech) {
+      const line = this.speech.tick(this.wait.holding)
+      if (!this.speech) return
+      if ('wait' in line && line.wait && pref.sync) this.wait.begin()
+      else this.wait.finish()
+      this.status = line.zh ? 'speaking' : line.busy ? 'recognizing' : 'listening'
+      if (line.zh && this.notice) {
+        this.ui.message('')
+        this.notice = false
+      }
+      this.ui.render(line.original, line.zh, pref.mode, !!line.original)
+      return
+    }
+    if (!this.cues.length) {
+      if (!this.loading && this.status === 'idle') void this.load()
+      return
+    }
+    const time = video.currentTime
+    const i = locate(this.cues, time)
+    this.pump(i, time)
+    const c = this.cues[i],
+      group = this.results.get(i)
+    const waiting =
+      c && !group && !this.failed.has(this.owner[i]) && this.pending >= 0 && c.start <= time + 6
+    if (waiting && pref.sync) this.wait.begin()
+    else this.wait.finish()
+    if (!c || (c.start > time && (!group || this.cues[group.first].start > time))) {
+      this.ui.render('', '', pref.mode, true)
+      return
+    }
+    if (group) {
+      if (this.notice) this.ui.message('')
+      this.notice = false
+      const original = this.cues
+        .slice(group.first, group.last + 1)
+        .reduce((a, c) => joinText(a, c.text), '')
+      this.ui.render(original, group.zh, pref.mode, true)
+    } else {
+      this.ui.render(c.text, '', pref.mode, true)
+      if (
+        pref.mode === 'only' &&
+        !this.notice &&
+        !this.failed.has(this.owner[i]) &&
+        this.backoff === 0
+      ) {
+        this.notice = true
+        this.ui.message('翻译中…')
+      }
+    }
+  }
+  info() {
+    return {
+      id: this.id,
+      status: this.label,
+      tracks: this.tracks,
+      selected: this.selected,
+      source: this.source,
+      count: this.speech?.count ?? this.cues.length,
+      enabled: this.enabled,
+    }
+  }
+}
+
+function cycle() {
+  if (!chrome.runtime?.id) {
+    bufferSetting(false)
+    current?.dispose()
+    clearInterval(timer)
+    return
+  }
+  if (!loaded) return
+  const id = watchId()
+  const p = id ? document.querySelector<HTMLElement>('#movie_player') : null
+  const v = p?.querySelector<HTMLVideoElement>('video.html5-main-video,video')
+  if (current && (current.id !== id || current.video !== v || current.player !== p)) {
+    current.dispose()
+    current = undefined
+  }
+  if (id && p && v && !current) current = new Playback(id, p, v)
+  current?.tick()
+}
+async function refresh() {
+  const next = await send({ type: 'prefs' })
+  if (next.error) return
+  pref = next
+  bufferSetting()
+  loaded = true
+  current?.dispose()
+  current = undefined
+  cycle()
+}
+chrome.runtime.onMessage.addListener((m, _s, reply) => {
+  if (m.type === 'refresh') void refresh()
+  if (m.type === 'syncSetting') {
+    pref.sync = m.enabled
+    bufferSetting(current?.enabled)
+    if (current?.speech) current.reset()
+    else if (!pref.sync) current?.wait.finish()
+  }
+  if (m.type === 'asrSetting') {
+    pref.asr = m.enabled
+    bufferSetting(current?.enabled)
+    if (current && (current.speech || ['none', 'audio'].includes(current.status))) current.reset()
+  }
+  if (m.type === 'fonts') {
+    pref.fonts = m.fonts
+    current?.ui.setFonts(pref.fonts)
+  }
+  if (m.type === 'mode') {
+    pref.mode = m.mode
+    cycle()
+  }
+  if (current && current.id === m.id) {
+    if (m.type === 'track') {
+      current.selected = m.track
+      current.toggle(true)
+    }
+    if (m.type === 'toggle') current.toggle(m.value)
+  }
+  reply(current?.info() ?? null)
+})
+const timer = setInterval(cycle, 100)
+document.addEventListener('yt-navigate-finish', cycle)
+window.addEventListener('pagehide', () => {
+  bufferSetting(false)
+  current?.dispose()
+  current = undefined
+})
+void refresh()
