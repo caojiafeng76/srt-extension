@@ -82,9 +82,20 @@ with sync_playwright() as p:
                 const v=document.querySelector("video")
                 Object.defineProperties(v,{paused:{value:false},readyState:{value:4},currentTime:{get:()=>Number(v.dataset.time||10.5)}})
               }})}""")
+        else:
+            # Autoplay can be suppressed even in the disposable test profile.
+            tab.locator('#movie_player video').first.wait_for(state='attached',timeout=15000)
+            tab.evaluate("""() => {
+              const v=document.querySelector('#movie_player video')
+              if (v.paused) v.play().catch(()=>{})
+            }""")
         if immediate:return
         status=wait_status()
         if len(sys.argv)>1:
+            if status=='idle':
+                print('player',tab.evaluate("""()=>[document.querySelector('#movie_player video')?.readyState,
+                    document.querySelector('#movie_player .ytp-error')?.innerText?.slice(0,140),
+                    document.querySelector('#movie_player')?.getPlayerResponse?.()?.playabilityStatus?.status]"""))
             print(tab.evaluate("""()=>[document.querySelector('#movie_player video')?.currentTime,document.querySelector('#movie_player')?.classList.contains("ad-showing"),document.querySelector('.sm-translate')?.getBoundingClientRect().width,document.querySelector('.sm-layer')?.getBoundingClientRect().width,performance.getEntriesByType('resource').filter(e=>e.name.includes('/get_panel')).map(e=>e.decodedBodySize)]"""),flush=True)
         print('result',status,'calls',sw.evaluate('self.calls'),flush=True)
         return status
@@ -109,6 +120,11 @@ with sync_playwright() as p:
         }
         const id=movie.getPlayerResponse().videoDetails.videoId
         if(id==='NNNNNNNNNNN'||id.startsWith('SSSSSSSSSS')){
+          window.stops=[]
+          video.addEventListener('pause',()=>stops.push({at:video.currentTime,when:performance.now()}))
+          video.addEventListener('playing',()=>{if(stops.length)stops.at(-1).ms=performance.now()-stops.at(-1).when})
+          if(location.search.includes('buffer=1'))
+            window.__shuangmuBufferedAudio=(_,time,last)=>last<0&&time<6.9?{start:0,buffer:'__PCM__'}:null
           fetch('/test-tone.wav').then(r=>r.blob()).then(blob=>{
             video.src=URL.createObjectURL(blob)
             if(id.startsWith('SSSSSSSSSS')){
@@ -130,16 +146,22 @@ with sync_playwright() as p:
         }
         </script></body></html>"""
         import json
-        import io, math, struct, wave
+        import io, math, struct, wave, base64
         audio=io.BytesIO()
         with wave.open(audio,'wb') as wav:
             wav.setparams((1,2,16000,0,'NONE','NONE'))
             tone=b''.join(struct.pack('<h',int(12000*math.sin(i*math.pi/20))) for i in range(24000))
             wav.writeframes((tone+bytes(25600))*16)
+        # Local, timed audio instead of a network-dependent YouTube stream.
+        short=io.BytesIO()
+        with wave.open(short,'wb') as wav:
+            wav.setparams((1,2,16000,0,'NONE','NONE'))
+            wav.writeframes((tone+bytes(25600))*3)
+        buffered=fixture.replace('__PCM__',base64.b64encode(short.getvalue()).decode())
         ctx.route('https://www.youtube.com/test-tone.wav',lambda r:r.fulfill(body=audio.getvalue(),content_type='audio/wav'))
         cues=[(10000,1000,'I’m looking'),(11000,2000,'forward to seeing you.'),(15000,2000,'Yes!'),(1200000,4000,'Hello')]
         data={"events":[{"tStartMs":t,"dDurationMs":d,"segs":[{"utf8":s}]} for t,d,s in cues]}
-        ctx.route('https://www.youtube.com/watch?*',lambda r:r.fulfill(body=fixture,content_type='text/html'))
+        ctx.route('https://www.youtube.com/watch?*',lambda r:r.fulfill(body=buffered if 'buffer=1' in r.request.url else fixture,content_type='text/html'))
         ctx.route('https://www.youtube.com/api/timedtext*',lambda r:r.fulfill(body='' if '?v=P' in r.request.url else json.dumps(data),content_type='application/json'))
         def panel(route):
             body=route.request.post_data_json
@@ -268,11 +290,17 @@ with sync_playwright() as p:
         assert tab.locator('.sm-layer .orig').text_content()=='Spoken line 1'
         assert zh.text_content()=='模拟翻译 0'
         assert sw.evaluate('self.asrCalls')==1
+        assert tab.evaluate('video.paused && stops.length===2'),tab.evaluate('stops')
         sw.evaluate('self.asrDelay=2400')
+        tab.wait_for_function('stops.length===2 && stops[1].ms>0',timeout=4500)
+        assert 1000<=tab.evaluate('stops[1].ms')<6100
+        assert not zh.is_visible()
         for _ in range(55):
             if sw.evaluate('self.asrCalls')==2:break
             tab.wait_for_timeout(100)
         assert sw.evaluate('self.asrCalls')==2
+        assert tab.evaluate('video.paused && stops.length===3')
+        print('realtime holds',tab.evaluate('stops'),flush=True)
         tab.evaluate('video.currentTime=16;video.pause()')
         tab.wait_for_timeout(2700)
         assert not zh.is_visible() and sw.evaluate('self.calls')==7
@@ -329,7 +357,22 @@ with sync_playwright() as p:
             assert (700<held<3000 if variant=='1' else 5800<held<7200)
             assert not tab.evaluate('video.paused')
             if variant=='1':assert zh.text_content()=='我很期待见到你。'
-        sw.evaluate('self.delay=100')
+        sw.evaluate('self.delay=100;self.asrDelay=3000')
+        tab.goto('https://www.youtube.com/watch?v=NNNNNNNNNNN&buffer=1',wait_until='domcontentloaded')
+        tab.wait_for_function('stops.length===2 && video.paused',timeout=13000)
+        assert info()['source']=='语音识别（预读）'
+        assert not zh.is_visible()
+        assert 1.95<tab.evaluate('video.currentTime')<2.55
+        tab.wait_for_function('stops.length===2 && stops[1].ms>0',timeout=5800)
+        assert 300<tab.evaluate('stops[1].ms')<5900
+        assert tab.locator('.sm-layer .orig').text_content()=='Spoken line 5'
+        tab.wait_for_function('stops.length===3 && video.paused',timeout=4800)
+        print('ahead holds',tab.evaluate('stops'),flush=True)
+        tab.evaluate('video.play()')
+        tab.wait_for_timeout(400)
+        assert tab.evaluate('!video.paused && stops.length===3')
+        tab.evaluate('video.pause()')
+        sw.evaluate('self.asrDelay=100')
         total=sw.evaluate('self.calls')
         sw.evaluate('self.statusCode=401')
         assert load('BBBBBBBBBBB')=='auth'

@@ -23,7 +23,12 @@ export class Segmenter {
   private speech = 0
   private quiet = 0
   private lead = new Int16Array(0)
-  push(frame: Int16Array) {
+  get voiced() {
+    return this.speech > 0
+  }
+  // A full buffer can end in the middle of a word. Only a detected gap
+  // after speech is a safe opportunity to pause playback.
+  push(frame: Int16Array): { pcm: Int16Array; reason: 'limit' | 'silence' } | undefined {
     let energy = 0
     for (const sample of frame) energy += sample * sample
     const voiced = energy > frame.length * 100 * 100
@@ -49,10 +54,14 @@ export class Segmenter {
     if (this.used === maxSamples) {
       const part = this.flush()
       if (n < frame.length) this.push(frame.subarray(n))
-      return part
+      if (part) return { pcm: part, reason: 'limit' }
+      return
     }
     const pause = this.used >= sampleRate * 2.4 ? 0.28 : 0.65
-    if (this.quiet >= sampleRate * pause) return this.flush()
+    if (this.quiet >= sampleRate * pause) {
+      const part = this.flush()
+      if (part) return { pcm: part, reason: 'silence' }
+    }
   }
   flush() {
     const part = this.speech >= sampleRate * 0.16 ? this.pcm.slice(0, this.used) : undefined
@@ -66,7 +75,8 @@ export class Segmenter {
 export function encodePCM(pcm: Int16Array) {
   const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)
   let raw = ''
-  for (let i = 0; i < bytes.length; i += 8192) raw += String.fromCharCode(...bytes.subarray(i, i + 8192))
+  for (let i = 0; i < bytes.length; i += 8192)
+    raw += String.fromCharCode(...bytes.subarray(i, i + 8192))
   return btoa(raw)
 }
 

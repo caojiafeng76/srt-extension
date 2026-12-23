@@ -36,10 +36,19 @@ async function send(message: object) {
   }
 }
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-let pref: Pref = { auto: false, mode: 'zh', keySet: false, fonts: defaultFonts, asr: true, sync: true }
+let pref: Pref = {
+  auto: false,
+  mode: 'zh',
+  keySet: false,
+  fonts: defaultFonts,
+  asr: true,
+  sync: true,
+}
 function bufferSetting(enabled = pref.auto) {
   window.dispatchEvent(
-    new CustomEvent('sm-ahead-setting', { detail: enabled && pref.keySet && pref.asr && pref.sync }),
+    new CustomEvent('sm-ahead-setting', {
+      detail: enabled && pref.keySet && pref.asr && pref.sync,
+    }),
   )
 }
 let current: Playback | undefined
@@ -92,7 +101,7 @@ class Playback {
     return !this.disposed && this.id === watchId()
   }
   get label() {
-    if (this.wait.holding) return 'syncing'
+    if (this.wait.holding && this.status !== 'speaking') return 'syncing'
     return this.enabled ? (!pref.keySet ? 'missing' : this.status) : 'off'
   }
   tell(code: string) {
@@ -155,7 +164,8 @@ class Playback {
   }
   get ad() {
     return (
-      this.player.classList.contains('ad-showing') || this.player.classList.contains('ad-interrupting')
+      this.player.classList.contains('ad-showing') ||
+      this.player.classList.contains('ad-interrupting')
     )
   }
   startSpeech(lang: string) {
@@ -176,13 +186,6 @@ class Playback {
         if (code !== 'recheck') this.tell(code)
       },
     }
-    const realtime = () => {
-      this.speech?.close()
-      this.wait.finish()
-      this.speech = new Speech(this.video, hooks, lang)
-      this.source = '语音识别（实时）'
-      this.tell('realtime')
-    }
     if (
       pref.sync &&
       this.video.currentSrc.startsWith('blob:') &&
@@ -190,8 +193,14 @@ class Playback {
       !this.video.srcObject
     ) {
       this.source = '语音识别（预读）'
-      this.speech = new Ahead(this.video, hooks, lang, realtime)
-    } else this.speech = new Speech(this.video, hooks, lang)
+      this.speech = new Ahead(this.video, hooks, lang, this.wait, (live) => {
+        this.source = live ? '语音识别（实时）' : '语音识别（预读）'
+        this.ui.message(live ? errors.realtime : '已恢复音频预读')
+      })
+    } else {
+      this.source = '语音识别（实时）'
+      this.speech = new Speech(this.video, hooks, lang, pref.sync ? this.wait : undefined)
+    }
     this.tell('listening')
     this.notice = true
   }
@@ -325,7 +334,11 @@ class Playback {
     if (!this.valid) return
     const { player, video } = this
     const ad = this.ad
-    this.ui.mount(this.enabled, errors[this.label] || '', !player.classList.contains('ytp-autohide'))
+    this.ui.mount(
+      this.enabled,
+      errors[this.label] || '',
+      !player.classList.contains('ytp-autohide'),
+    )
     if (!this.enabled || !pref.keySet) return
     if (ad || video.seeking || (video.ended && !this.speech)) {
       if (ad || video.ended) this.wait.finish(false)
@@ -336,10 +349,8 @@ class Playback {
     if (!video.paused && video.readyState >= 2) this.started = true
     if (!this.started) return
     if (this.speech) {
-      const line = this.speech.tick(this.wait.holding)
+      const line = this.speech.tick()
       if (!this.speech) return
-      if ('wait' in line && line.wait && pref.sync) this.wait.begin()
-      else this.wait.finish()
       this.status = line.zh ? 'speaking' : line.busy ? 'recognizing' : 'listening'
       if (line.zh && this.notice) {
         this.ui.message('')

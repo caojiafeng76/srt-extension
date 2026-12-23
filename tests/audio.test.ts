@@ -32,7 +32,7 @@ test('静音和短促噪音不上传，停顿切分并保留末尾语音', () =>
   feed(sound, 3)
   expect(feed(quiet, 45)).toHaveLength(0)
   feed(sound, 148)
-  expect(feed(quiet, 15)).toHaveLength(1)
+  expect(feed(quiet, 15).map((chunk) => chunk?.reason)).toEqual(['silence'])
   feed(sound, 20)
   expect(s.flush()!.length).toBeGreaterThanOrEqual(6400)
   expect(s.flush()).toBeUndefined()
@@ -43,7 +43,10 @@ test('连续语音最长六秒，跨帧剩余样本留给下一段', () => {
   const input = new Int16Array(510).fill(200)
   for (let i = 0; i < 400; i++) {
     const out = s.push(input)
-    if (out) sizes.push(out.length)
+    if (out) {
+      expect(out.reason).toBe('limit')
+      sizes.push(out.pcm.length)
+    }
   }
   expect(sizes).toEqual([96000, 96000])
   expect(s.flush()?.length).toBe(12000)
@@ -78,8 +81,8 @@ for (const [status, code] of [
 ] as const)
   test('语音识别失败不重复上传 ' + status, async () => {
     const api = spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status }))
-    await expect(recognize(encodePCM(sound), 'test-key', new AbortController().signal)).rejects.toThrow(
-      code,
-    )
+    await expect(
+      recognize(encodePCM(sound), 'test-key', new AbortController().signal),
+    ).rejects.toThrow(code)
     expect(api).toHaveBeenCalledTimes(1)
   })

@@ -1,4 +1,16 @@
-# 双幕 0.5.0 测试记录
+# 双幕测试记录
+
+## 0.5.1 无字幕视频同步修复
+
+使用独立 Chromium 配置、实际播放时钟、合成音频和模拟接口。以下耗时只描述本地测试条件，未使用个人 API Key。
+
+- `bun run check`、`bun run build` 和 `bun run test` 通过，48 项测试共 599 次断言。覆盖连续发言、自然停顿、手动跳过、等待关闭、空识别结果、两倍速和预读恢复。测试包内 11 个文件与 `dist` 逐项核对 SHA-256 一致。
+- 实时识别使用 1.5 秒声音、0.8 秒静音交替播放。检测到停顿后，视频分别在约 2.09 秒和 4.40 秒暂停。第一次等待和阅读合计约 1.27 秒。恢复播放时旧译文已清空，第二次等待中拖动进度不会显示旧结果。
+- 预读测试用已知时间的本地音频模拟播放器缓冲区。识别延迟 3 秒，翻译延迟 0.1 秒。视频在 2.21 秒左右再次暂停，约 1.10 秒后显示下一句并继续。在约 4.51 秒手动跳过下一次等待，未被重复拦截。
+- 保留有字幕视频的起播和跳转等待。模拟慢请求时，等待约 6.01 秒后播放器自动继续。关闭等待时不暂停。
+- 本次独立浏览器访问 YouTube 样本 `mPZkdNFkNps` 和 `pTB0EiLXUC8` 时，播放器均返回 `LOGIN_REQUIRED`，进度停在 0 秒。下方旧版的真实页面结果不能作为本次修复的实测结果。
+
+## 0.5.0 原版测试记录
 
 本次更新使用解压后的扩展复测了离线样本、模拟浏览器流程和真实 YouTube 页面。使用模拟语音识别与翻译响应，未使用个人密钥。
 
@@ -67,7 +79,7 @@ bun run package
 python -m pip install playwright
 python -m playwright install chromium
 $env:CHROMIUM = python -c "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()"
-Expand-Archive -LiteralPath release/shuangmu-0.5.0.zip -DestinationPath .work/package-check -Force
+Expand-Archive -LiteralPath release/shuangmu-0.5.1.zip -DestinationPath .work/package-check -Force
 $env:EXTENSION_DIR = (Resolve-Path .work/package-check).Path
 python -X utf8 tests/browser.py
 python -X utf8 tests/browser.py mPZkdNFkNps pTB0EiLXUC8 UF8uR6Z6KLc

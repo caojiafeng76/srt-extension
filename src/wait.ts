@@ -1,7 +1,7 @@
-// Only the pause we initiated may be released. A manual play immediately
-// overrides the hold for this startup/seek, even if the network is still busy.
+// Existing captions share one startup key. Audio can wait once per segment.
 export class SubtitleWait {
-  private used = false
+  private used?: string
+  private onRelease?: () => void
   private timer?: ReturnType<typeof setTimeout>
   private src = ''
   get holding() {
@@ -17,20 +17,29 @@ export class SubtitleWait {
   private override = () => {
     if (this.holding) this.finish(false)
   }
-  begin() {
+  begin(key = 'startup', onRelease?: () => void) {
     const v = this.video
-    if (this.used || v.paused || v.ended || v.seeking || !this.valid()) return
-    this.used = true
+    if (this.used === key || this.holding || v.paused || v.ended || v.seeking || !this.valid())
+      return false
+    this.used = key
     this.src = v.currentSrc
     v.pause()
-    if (!v.paused) return
+    if (!v.paused) return false
+    this.onRelease = onRelease
     this.timer = setTimeout(() => this.finish(), 6000)
     this.notice('正在准备字幕，最多等 6 秒。点击播放可跳过')
+    return true
+  }
+  reading() {
+    if (this.holding) this.notice('')
   }
   finish(resume = true) {
     if (!this.holding) return
     clearTimeout(this.timer)
     this.timer = undefined
+    const release = this.onRelease
+    this.onRelease = undefined
+    release?.()
     this.notice('')
     const v = this.video
     if (resume && this.valid() && v.currentSrc === this.src && v.paused && !v.ended)
@@ -38,7 +47,7 @@ export class SubtitleWait {
   }
   reset() {
     this.finish()
-    this.used = false
+    this.used = undefined
   }
   dispose() {
     this.finish()

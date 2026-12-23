@@ -1,6 +1,7 @@
 import { encodePCM, mono16, sampleRate, Segmenter } from './audio'
 import { rangeBatch, type Cue } from './core'
-import type { Hooks } from './speech'
+import { Speech, type Hooks } from './speech'
+import type { SubtitleWait } from './wait'
 
 export interface TimedLine extends Cue {
   zh: string
@@ -14,11 +15,11 @@ export function splitAhead(channels: Float32Array[], start: number, from: number
   function add(pcm: Int16Array | undefined, at: number) {
     if (!pcm) return
     const end = start + at / sampleRate
-    list.push({ pcm, start: end - pcm.length / sampleRate, end })
+    list.push({ pcm, start: start + (at - pcm.length) / sampleRate, end })
   }
   for (let i = offset; i < samples.length; i += 320) {
     const end = Math.min(samples.length, i + 320)
-    add(split.push(samples.subarray(i, end)), end)
+    add(split.push(samples.subarray(i, end))?.pcm, end)
   }
   add(split.flush(), samples.length)
   return list
@@ -35,19 +36,26 @@ export class Ahead {
   private queue: ReturnType<typeof splitAhead> = []
   private retryAt = 0
   private missingSince = 0
+  private stalledAt?: number
   private lastStart = -1
   private decoder?: OfflineAudioContext
-  count = 0
+  private live?: Speech
+  private completed = 0
+  get count() {
+    return this.completed + (this.live?.count ?? 0)
+  }
   constructor(
     private video: HTMLVideoElement,
     private hooks: Hooks,
     private lang: string,
-    private fallback: () => void,
+    private wait: SubtitleWait,
+    private onMode: (live: boolean) => void,
   ) {
     this.cursor = this.covered = video.currentTime
   }
   close() {
     this.closed = true
+    this.live?.close()
     this.queue = []
     this.lines = []
     this.decoder = undefined
@@ -56,21 +64,33 @@ export class Ahead {
     return !this.closed && this.hooks.valid()
   }
   private retry() {
-    const gap = this.cursor - this.video.currentTime
     const now = performance.now()
+    if (this.live) {
+      this.retryAt = now + 1800
+      return
+    }
+    const gap = this.cursor - this.video.currentTime
     this.retryAt = now + (gap > 2 ? 900 : 200)
     this.missingSince ||= now
-    if (gap <= 0.2 && now - this.missingSince > 1550) this.fallback()
+    // Keep playing the translated tail even if the next block is unavailable.
+    if (gap <= 0.01 && now - this.missingSince > 1550) {
+      this.wait.finish()
+      this.stalledAt = undefined
+      this.live = new Speech(this.video, this.hooks, this.lang, this.wait)
+      this.onMode(true)
+      this.retryAt = now + 1800
+    }
   }
   private async load() {
-    const data = await this.hooks.request({ type: 'ahead', time: this.cursor, last: this.lastStart })
+    const time = this.live ? this.video.currentTime : this.cursor
+    const data = await this.hooks.request({ type: 'ahead', time, last: this.lastStart })
     if (!this.active()) return
     if (
       typeof data?.buffer !== 'string' ||
       data.buffer.length > 1100000 ||
       !Number.isFinite(data.start) ||
-      data.start > this.cursor + 0.05 ||
-      data.start < this.cursor - 16
+      data.start > time + 0.05 ||
+      data.start < time - 16
     ) {
       return this.retry()
     }
@@ -81,16 +101,27 @@ export class Ahead {
     const audio = await this.decoder.decodeAudioData(bytes.buffer)
     if (!this.active()) return
     const end = data.start + audio.duration
-    if (end <= this.cursor + 0.04 || audio.duration > 16 || audio.numberOfChannels > 2) {
+    if (end <= time + 0.04 || audio.duration > 16 || audio.numberOfChannels > 2) {
       return this.retry()
     }
-    this.missingSince = 0
+    let from = this.lastStart < 0 ? Math.max(0, this.cursor - 0.8) : this.cursor
+    if (this.live) {
+      // A sentence may have finished during the asynchronous probe. Never
+      // preempt its request or replay audio already sent for recognition.
+      const tail = this.live.resumeFrom
+      if (tail === undefined || this.video.paused || end < this.video.currentTime + 0.25)
+        return this.retry()
+      from = tail
+    }
     const planes = Array.from({ length: audio.numberOfChannels }, (_, i) => audio.getChannelData(i))
-    this.queue = splitAhead(
-      planes,
-      data.start,
-      this.lastStart < 0 ? Math.max(0, this.cursor - 0.8) : this.cursor,
-    )
+    this.queue = splitAhead(planes, data.start, from)
+    if (this.live) {
+      this.completed += this.live.count
+      this.live.close()
+      this.live = undefined
+      this.onMode(false)
+    }
+    this.missingSince = 0
     this.lastStart = data.start
     this.cursor = end
     this.covered = this.queue[0]?.start ?? end
@@ -103,7 +134,7 @@ export class Ahead {
         try {
           await this.load()
         } catch {
-          if (this.active()) this.fallback()
+          if (this.active()) this.retry()
         }
         return
       }
@@ -112,7 +143,7 @@ export class Ahead {
         const reply = await this.hooks.request({ type: 'recognize', pcm: encodePCM(pcm) })
         if (!this.active()) return
         if (reply.error) return this.hooks.error(reply.error)
-        if (reply.text) {
+        if (reply.text && end > this.video.currentTime) {
           const cue = { start, end, text: reply.text }
           const before = this.lines.slice(-2).filter((c) => start - c.end < 12)
           const batch = rangeBatch(
@@ -131,7 +162,7 @@ export class Ahead {
           if (result.error) return this.hooks.error(result.error)
           this.lines.push({ ...cue, zh: result.groups[0].zh })
           this.lines = this.lines.slice(-14)
-          this.count++
+          this.completed++
         }
       }
       this.queue.shift()
@@ -142,17 +173,33 @@ export class Ahead {
       this.busy = false
     }
   }
-  tick(holding: boolean) {
+  tick() {
     const v = this.video,
       time = v.currentTime
+    if (this.live) {
+      const line = this.live.tick()
+      if (!v.ended && !v.paused && this.live.resumeFrom !== undefined) void this.pump()
+      return line
+    }
     const more = !v.ended && (!Number.isFinite(v.duration) || this.covered < v.duration - 0.06)
-    if (more && (!v.paused || holding) && this.covered - time < 12) void this.pump()
+    if (more && (!v.paused || this.wait.holding) && this.covered - time < 12) void this.pump()
     const line = this.lines.find((l) => l.start <= time && time < l.end)
+    // covered stops at the first untranslated utterance, not at the end
+    // of the downloaded audio. Wait at that boundary, including mid-video.
+    const lead = this.queue.length ? 0.1 * v.playbackRate : 0
+    if (more && !line && time + lead >= this.covered) {
+      // Loading a block refines covered from a cursor to an exact onset.
+      // Keep the same hold across that change, even after skip or timeout.
+      this.stalledAt ??= time
+      this.wait.begin('ahead:' + this.stalledAt)
+    } else {
+      this.stalledAt = undefined
+      this.wait.finish()
+    }
     return {
       original: line?.text || '',
       zh: line?.zh || '',
       busy: this.busy,
-      wait: more && !line && time + 1.5 >= this.covered,
     }
   }
 }
