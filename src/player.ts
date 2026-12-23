@@ -21,6 +21,9 @@ import { Ahead } from './ahead'
 import { SubtitleWait } from './wait'
 
 interface Pref {
+  provider: string
+  revision: string
+  permitted: boolean
   auto: boolean
   mode: Mode
   keySet: boolean
@@ -30,7 +33,11 @@ interface Pref {
 }
 async function send(message: object) {
   try {
-    return await chrome.runtime.sendMessage(message)
+    return await chrome.runtime.sendMessage({
+      ...message,
+      provider: pref.provider,
+      revision: pref.revision,
+    })
   } catch {
     return { error: 'read' }
   }
@@ -38,6 +45,9 @@ async function send(message: object) {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 let pref: Pref = {
   auto: false,
+  provider: 'deepseek',
+  revision: '',
+  permitted: true,
   mode: 'zh',
   keySet: false,
   fonts: defaultFonts,
@@ -102,7 +112,13 @@ class Playback {
   }
   get label() {
     if (this.wait.holding && this.status !== 'speaking') return 'syncing'
-    return this.enabled ? (!pref.keySet ? 'missing' : this.status) : 'off'
+    return this.enabled
+      ? !pref.permitted
+        ? 'permission'
+        : !pref.keySet
+          ? 'missing'
+          : this.status
+      : 'off'
   }
   tell(code: string) {
     this.wait.finish()
@@ -158,7 +174,7 @@ class Playback {
     bufferSetting(this.enabled)
     this.reset()
     if (!this.enabled) this.tell('off')
-    else if (!pref.keySet) this.tell('missing')
+    else if (!pref.keySet) this.tell(pref.permitted ? 'missing' : 'permission')
     else this.started = true
     this.tick()
   }
@@ -170,7 +186,6 @@ class Playback {
   }
   startSpeech(lang: string) {
     const token = this.token
-    this.source = 'DeepSeek 语音识别'
     const hooks: Hooks = {
       valid: () =>
         this.valid &&
@@ -276,14 +291,16 @@ class Playback {
     this.pending = -1
     const error = answer.error
     if (error) {
-      if (['auth', 'funds', 'missing'].includes(error)) {
+      if (
+        ['auth', 'funds', 'missing', 'model', 'permission', 'region', 'request'].includes(error)
+      ) {
         this.reset()
         this.tell(error)
         return
       }
-      if (error === 'format') {
+      if (error === 'format' || error === 'refused') {
         this.failed.add(index)
-        this.tell('format')
+        this.tell(error)
       } else {
         this.backoff = Date.now() + (error === 'rate' ? 12000 : 3000)
         if (++this.retries >= 3) this.backoff = Infinity
@@ -427,18 +444,27 @@ function cycle() {
   if (id && p && v && !current) current = new Playback(id, p, v)
   current?.tick()
 }
+let refreshId = 0
 async function refresh() {
+  const id = ++refreshId
   const next = await send({ type: 'prefs' })
-  if (next.error) return
+  if (next.error || id !== refreshId) return
+  const changedAuto = next.auto !== pref.auto
+  bufferSetting(false)
   pref = next
-  bufferSetting()
   loaded = true
-  current?.dispose()
-  current = undefined
+  if (current) {
+    if (changedAuto) current.enabled = next.auto
+    current.reset()
+    bufferSetting(current.enabled)
+  } else bufferSetting()
   cycle()
 }
 chrome.runtime.onMessage.addListener((m, _s, reply) => {
   if (m.type === 'refresh') void refresh()
+  // Successful playback keeps all completed and in-flight work on model changes.
+  if (m.type === 'modelChanged' && pref.provider === 'openai' && current?.status === 'model')
+    current.reset()
   if (m.type === 'syncSetting') {
     pref.sync = m.enabled
     bufferSetting(current?.enabled)

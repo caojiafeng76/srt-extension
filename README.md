@@ -2,23 +2,35 @@
 
 [GitHub 下载](https://github.com/caojiafeng76/srt-extension/releases/download/v0.5.1/shuangmu-0.5.1.zip) · [Gitee 下载](https://gitee.com/caojiafeng/srt-extension/releases/download/v0.5.1/shuangmu-0.5.1.zip) · [隐私政策](PRIVACY.md) · [反馈问题](https://github.com/caojiafeng76/srt-extension/issues)
 
-在 Chrome 桌面版观看 YouTube 普通视频和直播回放。双幕优先读取人工字幕或 YouTube 自动字幕，用自己的 DeepSeek API Key 生成按语义断句的简体中文。没有字幕轨时，默认自动识别视频语音并生成双语字幕。不处理正在进行的直播、Shorts、内嵌播放器或其他网站。
+在 Chrome 桌面版观看 YouTube 普通视频和直播回放。双幕优先读取人工字幕或 YouTube 自动字幕，用自己的 DeepSeek 或 OpenAI API Key 生成按语义断句的简体中文。没有字幕轨时，默认自动识别视频语音并生成双语字幕。不处理正在进行的直播、Shorts、内嵌播放器或其他网站。
 
 ## 安装与使用
 
+OpenAI 功能目前在源码版中提供。上方 0.5.1 下载包仅支持 DeepSeek。
+
 1. 用 Chrome 120 或更新版本打开 `chrome://extensions/`，打开右上角的「开发者模式」。
 2. 将 [GitHub Releases 中的扩展 ZIP](https://github.com/caojiafeng76/srt-extension/releases/latest) 解压到固定位置，点「加载已解压的扩展程序」，选择直接包含 `manifest.json` 的文件夹。如果从源码构建，选择生成的 `dist` 目录。安装后请保留这个文件夹。
-3. 打开 Chrome 工具栏的扩展程序菜单，点「双幕」，填入你在 [DeepSeek 平台](https://platform.deepseek.com/api_keys) 创建的 API Key 并保存。保存时只检查基本格式，首次翻译才会验证密钥。
+3. 打开工具栏里的「双幕」，选择服务商。填入你在 [DeepSeek](https://platform.deepseek.com/api_keys) 或 [OpenAI](https://platform.openai.com/api-keys) 创建的 API Key 并保存。保存时只检查基本格式，首次请求才会验证密钥。
 4. 刷新安装前已打开的 YouTube 标签页，播放[带英文字幕的示例视频](https://www.youtube.com/watch?v=UF8uR6Z6KLc)。无需手动开启 CC。翻译默认开启，播放器的「译」按钮可以单独关闭当前视频的翻译。
 
-![双幕设置弹窗，示例使用模拟密钥](docs/popup.png)
+### 选择服务商和翻译模型
+
+已有用户升级后仍使用 DeepSeek，原密钥和字幕设置保留。首次选择 OpenAI 时，允许双幕访问 `api.openai.com`。拒绝时保留原服务商。权限撤销后可在弹窗点「授权访问 OpenAI 接口」。
+
+- **统一切换**。翻译和语音识别使用同一家服务商。两把密钥分别保存、替换和删除。切换服务商时清空当前播放任务，从当前位置继续，保留本片开关。已提交的请求可能产生费用。
+- **OpenAI 模型**。默认用 [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) 翻译，也可选择 [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol)。选择会保存在本机，从下一次翻译请求开始生效。已经显示或预译的字幕保留，不会因为换模型重新上传音频。无字幕时统一用 [GPT-Transcribe](https://developers.openai.com/api/docs/models/gpt-transcribe) 识别原文。
+- **使用条件**。需要对应 API 的可用额度及模型权限。无权限或额度不足时，双幕会提示，不会自动换服务商或切到更贵的模型。
+
+![双幕设置弹窗，使用模拟密钥](docs/popup.png)
+
+### 播放和显示
 
 - 默认**中文在上**，还可选「原文在上」或「仅中文」。切换模式直接复用已有译文。
 - 在「字号与颜色」中，点击中英文各自的色块选色，或输入六位十六进制色值。点「恢复默认颜色」可回到中文 `#719ea0`、英文 `#f2f6fa`，保留当前字号。
 - 拖动滑块或输入 10 至 48 的整数来调整字号。点「恢复默认字号」可将中文恢复为 20px，英文恢复为 16px。颜色和字号自动保存到本机。其他外语原文沿用英文样式。
 - 「等待字幕同步」默认开启。每次等待最多 6 秒，手动点播放可以跳过。关闭这个开关后，双幕会边播边译。有字幕的视频只在起播或拖动进度后等一次。
 - 有字幕时优先处理当前位置，再预译后面约一分钟的字幕。等待时双语模式先显示原文，仅中文模式短暂提示「翻译中」。
-- 同一语言优先人工字幕。外语视频即使自带中文翻译，也会尝试读取外语原文交给 DeepSeek。识别为中文原声时跳过。多音轨或语言不明确时，在扩展弹窗选择可读的外语原字幕。
+- 同一语言优先人工字幕。外语视频即使自带中文翻译，也会尝试读取外语原文交给所选服务商。识别为中文原声时跳过。多音轨或语言不明确时，在扩展弹窗选择可读的外语原字幕。
 - 点击「译」关闭当前视频的翻译会恢复 YouTube 原字幕的显示状态。若只想按需翻译，可关闭弹窗顶部的自动翻译，再对想翻译的视频点「译」。
 
 ## 无字幕时自动识别语音
@@ -33,7 +45,7 @@
 
 音频每段最长约 6 秒，上传前会再次核对视频和字幕轨。快进、切换视频或关闭翻译会清空待处理的任务。预读可能处理到尚未观看的内容，回看也可能再次识别并计费。
 
-**同步精度取决于音频和网络。** [DeepSeek 语音识别接口](https://api-docs.deepseek.com/zh-cn/api/asr/) 按段返回文本，没有逐词时间戳。字幕按音频片段对齐。连续快速讲话、背景音乐或关闭等待都可能让字幕滞后。网络太慢时可能缺句。静音片段会被过滤，但持续的背景音乐也可能触发识别。受保护的音轨或不支持音频读取的浏览器无法使用此功能。
+**同步精度取决于音频和网络。** 双幕使用识别返回的原文，按音频片段对齐。连续快速讲话、背景音乐或关闭等待都可能让字幕滞后。网络太慢时可能缺句。静音片段会被过滤，但持续的背景音乐也可能触发识别。受保护的音轨或不支持音频读取的浏览器无法使用此功能。
 
 ## 智能断句怎样工作
 
@@ -41,15 +53,15 @@
 
 ![模拟跨行字幕示例](docs/overlay.png)
 
-插件给字幕编号，附上临近原文和可用的前译，让 DeepSeek 结合上下文返回连续的编号范围与译文。时间取自原字幕。遇到长停顿、问答或明确换人会限制合并。若返回乱序、空白、缺号或重复，插件会缩小范围重试一次。只有片段时间时按现有时间点切换，有词级时间时可进一步拆分。跨批的未完句在时间、长度和显示状态允许时顺延。
+插件给字幕编号，附上临近原文和可用的前译，让所选模型结合上下文返回连续的编号范围与译文。时间取自原字幕。遇到长停顿、问答或明确换人会限制合并。若返回乱序、空白、缺号或重复，插件会缩小范围重试一次。只有片段时间时按现有时间点切换，有词级时间时可进一步拆分。跨批的未完句在时间、长度和显示状态允许时顺延。
 
 ## 隐私和费用
 
-- API Key 存在本机 Chrome 扩展存储中，不跨设备同步，**未额外加密**。只有受信任的扩展环境能读取。保存后输入框不回显原值，可随时替换或删除。请勿把密钥写进源码、截图或聊天。
-- 翻译时扩展后台直接向 `api.deepseek.com` 发送字幕片段、语种、编号、时长、间隔及必要的上下文。模型使用 `deepseek-flash` 非思考模式。预译和重试也可能产生费用，关闭翻译无法撤回已经处理的请求。
-- 无字幕识别开启时，双幕将当前视频的音频分段转换成单声道 16 kHz PCM WAV，使用同一密钥发往 DeepSeek 的 `/v1/tools/asr`。扩展不保存音频文件，不采集麦克风或其他标签页的声音。语音按上传时长计费，文本翻译另计。详见 [DeepSeek 官方价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)。
+- API Key 存在本机 Chrome 扩展存储中，不跨设备同步，**未额外加密**。只有受信任的扩展环境能读取。保存后输入框不回显原值，可随时替换或删除。扩展直连有密钥泄露风险。建议使用单独的受限 Key，设置用量上限。请勿把密钥写进源码、截图或聊天。
+- 后台直连所选服务商，提交字幕片段、语种、编号、时长、间隔及必要的上下文。无字幕且启用识别时，才会把当前视频音频分段转成单声道 16 kHz PCM WAV 提交。扩展不保存音频文件，不采集麦克风或其他标签页的声音。
+- DeepSeek 使用 `api.deepseek.com` 的 `deepseek-flash` 非思考模式和 `/v1/tools/asr`。OpenAI 使用 `api.openai.com` 的 `/v1/responses` 和 `/v1/audio/transcriptions`。预译、预读和重试也可能计费。详见 [DeepSeek 价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) 和 [OpenAI 价格](https://developers.openai.com/api/docs/pricing)。
 - 校验通过的译文在当前浏览器会话内缓存，目标上限约 4 MB。点「清除译文缓存」后，正在播放的页面仍保留已经显示或预译的内容，刷新页面可释放。彻底退出 Chrome 后会话缓存清空，本机设置和密钥保留。
-- 权限仅包括 `storage`、`scripting` 及 YouTube 桌面站和 DeepSeek API 两个站点的访问权限。YouTube 页面和内容脚本均不读取密钥。
+- 默认权限为 `storage`、`scripting` 及 YouTube 桌面站和 DeepSeek API 的站点权限。OpenAI API 访问权限按需申请。YouTube 页面和内容脚本均不读取密钥。
 
 ## 常见问题
 
@@ -73,4 +85,4 @@ bun run package
 
 `bun run package` 依次运行类型检查、离线测试、构建和 ZIP 打包。单独运行 `bun run build` 可刷新 `dist`。修改后在扩展管理页重新加载双幕，再刷新 YouTube 标签页。
 
-字幕来源在 `src/youtube.ts`，时间轴和分组校验在 `src/core.ts`，提示词与接口在 `src/deepseek.ts`，调度和后台通信在 `src/player.ts` 和 `src/background.ts`。浏览器测试及真实服务的验证边界见[测试记录](docs/TESTING.md)。
+字幕来源在 `src/youtube.ts`，时间轴和分组校验在 `src/core.ts`，翻译规则和接口在 `src/translation.ts`、`src/deepseek.ts` 和 `src/openai.ts`，调度和后台通信在 `src/player.ts` 和 `src/background.ts`。浏览器测试及真实服务的验证边界见[测试记录](docs/TESTING.md)。

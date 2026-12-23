@@ -1,11 +1,24 @@
+import { openAIPermission, service } from './providers'
 import { errors, isChinese, type Track } from './core'
-import { defaultFonts, defaultColors, hexColor, minFont, maxFont, readFonts, type Fonts } from './fonts'
+import {
+  defaultFonts,
+  defaultColors,
+  hexColor,
+  minFont,
+  maxFont,
+  readFonts,
+  type Fonts,
+} from './fonts'
 const el = <T extends HTMLElement = HTMLElement>(s: string) => document.getElementById(s) as T
 const key = el<HTMLInputElement>('key'),
   auto = el<HTMLInputElement>('auto'),
   track = el<HTMLSelectElement>('track')
 const modes = [...document.querySelectorAll<HTMLButtonElement>('[data-mode]')]
 const local = chrome.storage.local
+const provider = el<HTMLSelectElement>('provider')
+const model = el<HTMLSelectElement>('model')
+const grant = el<HTMLButtonElement>('grant')
+let selected = service({})
 let tab: number | undefined
 let info: any
 function result(text: string, fail = false) {
@@ -29,6 +42,7 @@ function setupFonts(saved: unknown) {
     hex: el<HTMLInputElement>(name + 'Hex'),
   }))
   function paint() {
+    el('sample').parentElement!.classList.toggle('large', fonts.zh + fonts.original > 61)
     const short = fonts.original > 20 || fonts.zh > 35
     chinese.textContent = short ? '回头见。' : sample[0]
     original.textContent = short ? 'See you.' : sample[1]
@@ -106,14 +120,29 @@ async function refresh() {
       : ['off', 'idle', 'chinese'].includes(data.status)
         ? ''
         : 'error')
-  const retry = ['read', 'rate', 'auth', 'network', 'funds', 'format', 'language', 'audio'].includes(
+  const retry = [
+    'read',
+    'rate',
+    'auth',
+    'network',
+    'funds',
+    'format',
+    'language',
+    'audio',
+    'model',
+    'speechModel',
+    'speechFormat',
+    'refused',
+    'request',
+    'region',
+  ].includes(data.status)
+  const btn = el('toggle')
+  btn.hidden = ['live', 'none', 'missing', 'permission', 'chinese', 'noSource'].includes(
     data.status,
   )
-  const btn = el('toggle')
-  btn.hidden = ['live', 'none', 'missing', 'chinese', 'noSource'].includes(data.status)
   btn.textContent = retry ? '重试' : data.enabled ? '关闭本片翻译' : '开启本片翻译'
   btn.onclick = async () => {
-    if (['auth', 'funds'].includes(data.status)) await chrome.storage.session.remove('fatal')
+    if (['auth', 'funds'].includes(data.status)) await chrome.storage.session.remove(selected.fatal)
     await tell({ type: 'toggle', value: retry || !data.enabled })
     await refresh()
   }
@@ -130,10 +159,57 @@ async function refresh() {
   }
   el('details').textContent = data.count ? data.source + ' · ' + data.count + ' 条字幕' : ''
 }
+async function showService() {
+  const prefs = await local.get(['provider', 'openaiModel', 'key', 'openaiKey'])
+  selected = service({ provider: prefs.provider, openaiModel: prefs.openaiModel })
+  const openAI = selected.provider === 'openai'
+  provider.value = selected.provider
+  el('modelRow').hidden = !openAI
+  if (openAI) model.value = selected.model
+  el('keyLabel').textContent = selected.name + ' API Key'
+  el('destination').textContent = selected.name
+  el<HTMLAnchorElement>('getKey').href = openAI
+    ? 'https://platform.openai.com/api-keys'
+    : 'https://platform.deepseek.com/api_keys'
+  mask(!!prefs[selected.field])
+  grant.hidden = !openAI || (await chrome.permissions.contains(openAIPermission))
+}
+
+function busy(value: boolean) {
+  for (const control of [
+    provider,
+    model,
+    grant,
+    key,
+    el<HTMLButtonElement>('save'),
+    el<HTMLButtonElement>('remove'),
+  ])
+    control.disabled = value
+}
+
+async function switchProvider() {
+  const next = provider.value
+  key.value = ''
+  busy(true)
+  try {
+    if (next === 'openai' && !(await chrome.permissions.request(openAIPermission))) {
+      result('未授权', true)
+      return
+    }
+    if (next !== selected.provider)
+      await local.set({ provider: next, revision: crypto.randomUUID() })
+    result('')
+  } catch {
+    result('授权或切换失败', true)
+  } finally {
+    await showService().finally(() => busy(false))
+  }
+}
+
 async function init() {
   await local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
   tab = (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id
-  const prefs = await local.get(['auto', 'key', 'mode', 'fonts', 'asr', 'sync'])
+  const prefs = await local.get(['auto', 'mode', 'fonts', 'asr', 'sync'])
   const sync = el<HTMLInputElement>('sync')
   sync.checked = prefs.sync !== false
   sync.onchange = () => void local.set({ sync: sync.checked })
@@ -142,7 +218,20 @@ async function init() {
   asr.onchange = () => void local.set({ asr: asr.checked })
   setupFonts(prefs.fonts)
   auto.checked = prefs.auto !== false
-  mask(!!prefs.key)
+  await showService()
+  busy(false)
+  provider.onchange = grant.onclick = () =>
+    void switchProvider().catch(() => result('设置读取失败', true))
+  model.onchange = async () => {
+    try {
+      await local.set({ openaiModel: model.value })
+      result('已保存')
+    } catch {
+      await showService()
+      result('模型保存失败', true)
+    }
+  }
+  chrome.permissions.onRemoved.addListener(() => void showService())
   update(String(prefs.mode || 'zh'))
   for (const button of modes)
     button.onclick = async () => {
@@ -161,15 +250,23 @@ async function init() {
   document.querySelector('form')!.onsubmit = async (e) => {
     e.preventDefault()
     const value = key.value.trim()
-    if (!/^sk-[\x21-\x7e]{8,250}$/.test(value)) return result('请检查密钥格式', true)
-    await chrome.storage.session.remove('fatal')
-    await local.set({ key: value })
-    mask(true)
-    result('已保存')
+    if (!/^sk-[\x21-\x7e]{8,}$/.test(value)) return result('请检查密钥格式', true)
+    busy(true)
+    try {
+      const { fatal, field } = selected
+      await chrome.storage.session.remove(fatal)
+      await local.set({ [field]: value, revision: crypto.randomUUID() })
+      mask(true)
+      result('已保存')
+    } catch {
+      result('保存失败', true)
+    } finally {
+      busy(false)
+    }
   }
   el('remove').onclick = async () => {
-    if (!confirm('删除本机保存的 DeepSeek 密钥？')) return
-    await local.remove('key')
+    if (!confirm('删除本机保存的 ' + selected.name + ' 密钥？')) return
+    await local.remove(selected.field)
     mask(false)
     result('密钥已删除')
   }

@@ -12,7 +12,7 @@ import {
   barriers,
   type Cue,
 } from '../src/core'
-import { translate } from '../src/deepseek'
+import { translate } from '../src/translation'
 import { readFonts, defaultColors } from '../src/fonts'
 
 test('升级时保留原字号并使用现有字幕颜色', () => {

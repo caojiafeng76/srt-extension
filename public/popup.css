@@ -54,7 +54,7 @@ footer,
   gap: 8px;
 }
 header {
-  padding: 12px 17px 10px;
+  padding: 9px 17px 7px;
 }
 h1 {
   font-size: 19px;
@@ -96,14 +96,17 @@ header span {
   transform: translateX(13px);
 }
 main {
-  padding: 0 17px 12px;
+  padding: 0 17px 8px;
 }
 .poster {
-  height: 132px;
+  height: 102px;
   position: relative;
   border-radius: 13px;
   overflow: hidden;
   background: #193344;
+}
+.poster.large {
+  height: 144px;
 }
 .scene {
   width: 100%;
@@ -148,7 +151,7 @@ main {
   padding: 3px;
   border-radius: 10px;
   background: #e8eeed;
-  margin: 9px 0 10px;
+  margin: 7px 0 8px;
 }
 .modes button {
   flex: 1;
@@ -308,6 +311,26 @@ select {
 }
 form {
   padding-top: 9px;
+}
+.services,
+.services label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.services {
+  justify-content: space-between;
+  margin-bottom: 9px;
+  font-size: 12px;
+}
+.services select {
+  color: #175a5c;
+  font-weight: 600;
+  cursor: pointer;
+}
+#grant {
+  margin-bottom: 8px;
+  font-weight: 600;
 }
 .bar {
   font-weight: 600;

@@ -1,4 +1,4 @@
-"""Isolated Chromium smoke test. Never contacts DeepSeek or uses a real API key."""
+"""Isolated Chromium smoke test. Never contacts paid APIs or uses a real API key."""
 from pathlib import Path
 import os, sys, tempfile
 from playwright.sync_api import sync_playwright
@@ -12,18 +12,28 @@ mock="""() => {
   self.calls=0
   self.asrCalls=0
   self.fetch=async(url,options)=>{
-    if(url==='https://api.deepseek.com/v1/tools/asr'){
+    const openai=url.startsWith('https://api.openai.com/')
+    if (options.headers.Authorization!=='Bearer '+(openai?'sk-test-openai-only':'sk-simulation-only')) throw Error('wrong service key')
+    if(url==='https://api.deepseek.com/v1/tools/asr'||url==='https://api.openai.com/v1/audio/transcriptions'){
+      if(openai && options.body.get('model')!=='gpt-transcribe') throw Error('wrong speech model')
       const file=options.body.get('file')
-      if(file.type!=='audio/wav'||file.size>192044||file.size<300||options.headers.Authorization!=='Bearer sk-simulation-only')throw Error('ASR request')
+      if(file.type!=='audio/wav'||file.size>192044||file.size<300)throw Error('ASR request')
       const data=new Int16Array(await file.arrayBuffer(),44)
       if(!data.some(v=>Math.abs(v)>100))throw Error('silence')
       const id=++self.asrCalls
+      if (self.holdAudio) {
+        self.holdAudio=false
+        self.heldSignal=options.signal
+        await new Promise(resolve=>self.releaseAudio=resolve)
+      }
       await new Promise(r=>setTimeout(r,self.asrDelay??100))
       return Response.json({text:'Spoken line '+id,duration_ms:data.length/16})
     }
-    if(url!=='https://api.deepseek.com/chat/completions')throw Error("unexpected destination")
+    if(url!==(openai?'https://api.openai.com/v1/responses':'https://api.deepseek.com/chat/completions'))throw Error("unexpected destination")
     const b=JSON.parse(options.body)
-    const {rows}=JSON.parse(b.messages[1].content)
+    const {rows}=JSON.parse(openai?b.input:b.messages[1].content)
+    if (rows.some(row=>row.text===self.forbiddenLine)) self.staleTranslation=true
+    self.lastModel=b.model
     self.calls++
     if(self.statusCode)return new Response('',{status:self.statusCode})
     const groups=[]
@@ -32,6 +42,7 @@ mock="""() => {
       groups.push({first:row.text==='forward to seeing you.'?row.id-1:row.id,last:row.id,zh:row.text==='forward to seeing you.'?'我很期待见到你。':'模拟翻译 '+row.id})
     }
     await new Promise(r=>setTimeout(r,self.delay??150))
+    if(openai)return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({groups})}]}]})
     return Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify({groups})}}]})
   }
 }"""
@@ -40,7 +51,7 @@ with sync_playwright() as p:
     if os.environ.get('CHROMIUM'):launch['executable_path']=os.environ['CHROMIUM']
     def start():
         return p.chromium.launch_persistent_context(profile.name,headless=True,locale="zh-CN",viewport={"width":1360,"height":850},
-        args=['--disable-extensions-except='+str(build),'--load-extension='+str(build),'--autoplay-policy=no-user-gesture-required','--host-resolver-rules=MAP api.deepseek.com ~NOTFOUND'],**launch)
+        args=['--disable-extensions-except='+str(build),'--load-extension='+str(build),'--autoplay-policy=no-user-gesture-required','--host-resolver-rules=MAP api.deepseek.com ~NOTFOUND,MAP api.openai.com ~NOTFOUND'],**launch)
     ctx=start()
     sw=ctx.service_workers[0] if ctx.service_workers else ctx.wait_for_event("serviceworker")
     sw.evaluate(mock)
@@ -72,7 +83,7 @@ with sync_playwright() as p:
             if last!=data['status']:
                 last=data['status']
                 print("state",data['id'],last,data['source'],data['count'],data['selected'],flush=True)
-            if last in ['chinese','read','none','language','format','auth','network','live','ready','choose','missing','off','speaking','audio']:return last
+            if last in ['chinese','read','none','language','format','auth','network','live','ready','choose','missing','off','speaking','audio','permission','model','speechModel','funds']:return last
         return last
     def load(vid, immediate=False):
         tab.goto('https://www.youtube.com/watch?v='+vid,wait_until='domcontentloaded',timeout=36000)
@@ -399,5 +410,144 @@ with sync_playwright() as p:
         assert popup.locator('#originalHex').input_value()=='#ffffff'
         assert popup.evaluate("async()=>Object.keys(await chrome.storage.session.get(null)).length===0")
         print("smoke OK",flush=True)
+        allowed="chrome.permissions.contains({origins:['https://api.openai.com/*']})"
+        assert not popup.evaluate(allowed)
+        assert popup.locator('#provider').input_value()=='deepseek'
+        # Headless Chromium cannot interact with its native permission dialog.
+        popup.evaluate("chrome.permissions.request=async()=>false")
+        popup.select_option('#provider','openai')
+        popup.locator('#provider:enabled').wait_for()
+        assert popup.input_value('#provider')=='deepseek'
+        assert popup.locator('#result').text_content()=='未授权'
+        assert not popup.evaluate(allowed)
+        ctx.close()
+
+        # Seed a granted origin in an isolated fixture. All behavior checks run
+        # after restoring the exact optional-permission production manifest.
+        import shutil
+        dest=Path(profile.name)/'test-extension'
+        shutil.copytree(build,dest)
+        build=dest
+        manifest=dest/'manifest.json'
+        original=manifest.read_bytes()
+        def grant_fixture():
+            pregrant=json.loads(original)
+            pregrant['host_permissions']+=pregrant.pop('optional_host_permissions')
+            manifest.write_text(json.dumps(pregrant),encoding='utf8')
+            try:
+                seed=start()
+                worker=seed.service_workers[0] if seed.service_workers else seed.wait_for_event('serviceworker')
+                assert worker.evaluate(allowed)
+                seed.close()
+            finally:
+                manifest.write_bytes(original)
+        def open_fixture():
+            global ctx,sw,tab,popup
+            ctx=start()
+            sw=ctx.service_workers[0] if ctx.service_workers else ctx.wait_for_event('serviceworker')
+            sw.evaluate(mock)
+            tab=ctx.pages[0]
+            popup=ctx.new_page()
+            popup.goto(sw.url.replace('background.js','popup.html'))
+            popup.locator('#provider:enabled').wait_for()
+            assert popup.evaluate(allowed)
+            ctx.route('https://www.youtube.com/watch?*',lambda r:r.fulfill(body=buffered if 'buffer=1' in r.request.url else fixture,content_type='text/html'))
+            ctx.route('https://www.youtube.com/api/timedtext*',lambda r:r.fulfill(json=data))
+            ctx.route('https://www.youtube.com/test-tone.wav',lambda r:r.fulfill(body=audio.getvalue(),content_type='audio/wav'))
+        def switch(provider):
+            popup.select_option('#provider',provider)
+            popup.locator('#provider:enabled').wait_for(timeout=4000)
+            assert popup.input_value('#provider')==provider
+        def save_key(value):
+            popup.fill('#key',value)
+            popup.click('#save')
+            popup.locator('#remove').wait_for(state='visible',timeout=3000)
+        grant_fixture()
+        open_fixture()
+        save_key('sk-simulation-only')
+        assert load(sample)=='ready'
+        popup.fill('#key','sk-an-unsaved-input')
+        switch('openai')
+        assert popup.input_value('#key')=='' and popup.locator('#remove').is_hidden()
+        assert popup.input_value('#model')=='gpt-6-luna'
+        assert wait_status()=='missing'
+        save_key('sk-test-openai-only')
+        assert wait_status()=='ready'
+        assert sw.evaluate('[self.calls,self.lastModel,self.asrCalls]')==[2,'gpt-6-luna',0]
+        popup.locator('body').screenshot(path=str(root/'.work/openai-popup.png'))
+        popup.select_option('#model','gpt-6.2-sol')
+        tab.wait_for_timeout(400)
+        assert sw.evaluate('self.calls')==2 and info()['status']=='ready'
+        assert load(sample)=='ready'
+        assert sw.evaluate('[self.calls,self.lastModel]')==[3,'gpt-6.2-sol']
+        popup.select_option('#model','gpt-6-luna')
+        assert load(sample)=='ready' and sw.evaluate('self.calls')==3
+        tab.locator('.sm-translate').click()
+        assert wait_status()=='off'
+        switch('deepseek')
+        assert wait_status()=='off'
+        switch('openai')
+        assert wait_status()=='off'
+        assert load('YYYYYYYYYYY')=='chinese' and sw.evaluate('self.asrCalls')==0
+        popup.locator('#asr').uncheck()
+        tab.goto('https://www.youtube.com/watch?v=NNNNNNNNNNN')
+        assert wait_status()=='none' and sw.evaluate('self.asrCalls')==0
+        popup.locator('#asr').check()
+        assert wait_status()=='speaking'
+        assert sw.evaluate('self.lastModel')=='gpt-6-luna'
+        tab.evaluate('video.pause()')
+        tab.goto('https://www.youtube.com/watch?v=NNNNNNNNNNN&buffer=1')
+        assert wait_status()=='speaking'
+        assert info()['source']=='语音识别（预读）'
+        tab.evaluate('video.pause()')
+        tab.wait_for_timeout(1000)
+        audio_calls=sw.evaluate('self.asrCalls')
+        popup.select_option('#model','gpt-6.2-sol')
+        tab.wait_for_timeout(600)
+        assert audio_calls==sw.evaluate('self.asrCalls')
+        # Complete an old transcription after switching providers. Its text
+        # must not get translated with either key, even if fetch ignores abort.
+        sw.evaluate('self.holdAudio=true')
+        tab.goto('https://www.youtube.com/watch?v=NNNNNNNNNNN&buffer=1')
+        for _ in range(60):
+            if sw.evaluate('!!self.releaseAudio'):break
+            tab.wait_for_timeout(100)
+        assert sw.evaluate('!!self.releaseAudio')
+        sw.evaluate("self.forbiddenLine='Spoken line '+self.asrCalls")
+        switch('deepseek')
+        assert sw.evaluate('self.heldSignal.aborted')
+        sw.evaluate('self.releaseAudio()')
+        tab.wait_for_timeout(500)
+        assert not sw.evaluate('self.staleTranslation')
+        assert load(sample)=='ready'
+        switch('openai')
+        assert wait_status()=='ready'
+        sw.evaluate('self.statusCode=401')
+        assert load('OOOOOOOOOOO')=='auth'
+        sw.evaluate('self.statusCode=0')
+        switch('deepseek')
+        assert wait_status()=='ready' and sw.evaluate('self.lastModel')=='deepseek-flash'
+        switch('openai')
+        assert wait_status()=='auth'
+        assert popup.evaluate("chrome.permissions.remove({origins:['https://api.openai.com/*']})")
+        assert wait_status()=='permission'
+        popup.locator('#grant').wait_for(state='visible')
+        assert not popup.evaluate(allowed)
+        before=sw.evaluate('self.calls')
+        assert load('VVVVVVVVVVV')=='permission'
+        assert sw.evaluate('self.calls')==before
+        ctx.close()
+        grant_fixture()
+        open_fixture()
+        assert popup.input_value('#provider')=='openai' and popup.input_value('#model')=='gpt-6.2-sol'
+        assert popup.input_value('#key')=='' and popup.locator('#remove').is_visible()
+        assert load(sample)=='ready' and sw.evaluate('self.lastModel')=='gpt-6.2-sol'
+        popup.once('dialog',lambda dialog:dialog.accept())
+        popup.click('#remove')
+        assert wait_status()=='missing'
+        switch('deepseek')
+        assert wait_status()=='ready'
+        assert sw.evaluate("async()=>{const p=await chrome.storage.local.get(null);return p.key==='sk-simulation-only'&&!p.openaiKey}")
+        print('OpenAI smoke OK',flush=True)
     ctx.close()
 profile.cleanup()

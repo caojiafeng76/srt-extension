@@ -14,7 +14,9 @@ let enabled = false,
   src = '',
   videoId = '',
   items: Piece[] = []
+let generation = 0
 function clear() {
+  generation++
   src = ''
   videoId = ''
   items = []
@@ -50,6 +52,7 @@ MediaSource.prototype.addSourceBuffer = function (mime) {
   const append = buffer.appendBuffer
   let init: Uint8Array | undefined,
     pending = new Uint8Array(0)
+  let seen = generation
   function remember(bytes: Uint8Array) {
     if (bytes.length < 1 || bytes.length > 1048576) return
     if (bytes[0] === 26 && bytes[1] === 69 && bytes[2] === 223 && bytes[3] === 163) {
@@ -73,6 +76,10 @@ MediaSource.prototype.addSourceBuffer = function (mime) {
       clear()
       src = page.v.currentSrc
       videoId = page.id
+    }
+    if (seen !== generation) {
+      pending = new Uint8Array(0)
+      seen = generation
     }
     if (!pending.length || clusterInfo(bytes)) pending = bytes.slice()
     else {

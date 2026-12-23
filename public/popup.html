@@ -162,8 +162,23 @@
         <small id="details"></small>
       </section>
       <form>
+        <div class="services">
+          <label>服务商
+            <select id="provider" disabled>
+              <option value="deepseek">DeepSeek</option>
+              <option value="openai">OpenAI</option>
+            </select>
+          </label>
+          <label id="modelRow" hidden>翻译模型
+            <select id="model">
+              <option value="gpt-6-luna">GPT-6 Luna</option>
+              <option value="gpt-6.2-sol">GPT-6.2 Sol</option>
+            </select>
+          </label>
+        </div>
+        <button id="grant" type="button" hidden>授权访问 OpenAI 接口</button>
         <div class="bar">
-          <label for="key">DeepSeek API Key</label
+          <label id="keyLabel" for="key">DeepSeek API Key</label
           ><button type="button" id="remove" hidden>删除密钥</button>
         </div>
         <div class="row">
@@ -172,15 +187,14 @@
             type="password"
             autocomplete="off"
             spellcheck="false"
-            maxlength="256"
             placeholder="输入 sk- 开头的密钥"
             required
           /><button id="save">保存</button>
         </div>
-        <p>密钥在本机未加密保存。启用后，字幕与上下文发往 DeepSeek，按用量计费。无字幕时默认分段上传视频音频，另按时长计费，可在上方关闭。</p>
+        <p>密钥在本机未加密保存。启用后，字幕与上下文发往 <span id="destination">DeepSeek</span>，按用量计费。无字幕时默认分段上传视频音频，另按时长计费，可在上方关闭。</p>
       </form>
       <footer>
-        <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener noreferrer"
+        <a id="getKey" href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener noreferrer"
           >获取密钥 ↗</a
         ><a href="https://github.com/caojiafeng76/srt-extension/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私政策</a><span role="status" id="result"></span><button id="clear">清除译文缓存</button>
       </footer>

@@ -204,9 +204,16 @@ export function validGroups(data: any, rows: Unit[]): Group[] {
 }
 export const errors: Record<string, string> = {
   language: '未读到所选语言的原文，请切换字幕来源',
-  missing: '请在扩展中填写 DeepSeek API Key',
+  missing: '请填写当前服务商的 API Key',
   auth: '密钥无效，请检查 API Key',
-  funds: 'DeepSeek 余额不足',
+  funds: '服务额度不足或已达消费上限',
+  permission: '请在双幕设置中授权访问 OpenAI',
+  model: '翻译模型不可用，请检查权限或切换模型',
+  speechModel: '语音模型不可用，请检查转写权限',
+  speechFormat: '语音转写结果异常',
+  region: '当前地区无法使用 OpenAI',
+  request: '翻译请求未通过服务校验',
+  refused: '模型未能翻译这段字幕',
   rate: '请求过于频繁，稍后重试',
   network: '翻译服务暂时不可用',
   format: '这段字幕翻译失败',
