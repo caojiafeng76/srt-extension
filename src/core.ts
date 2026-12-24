@@ -11,7 +11,50 @@ export interface Cue {
   update?: boolean
 }
 export type Mode = 'zh' | 'original' | 'only'
-export type Group = { first: number; last: number; zh: string }
+export type NameEdit = { start: number; end: number; to: string }
+export type Group = { first: number; last: number; zh: string; edits?: NameEdit[] }
+
+// The model can suggest substitutions, never a replacement transcript.
+export function nameEdits(text: string, changes: unknown, terms: readonly { source: string }[]) {
+  if (!Array.isArray(changes) || !changes.length || changes.length > 8) return
+  const edits: NameEdit[] = []
+  for (const item of changes) {
+    const from = item?.from,
+      to = item?.to
+    if (
+      typeof from !== 'string' ||
+      !from ||
+      from.trim() !== from ||
+      from.length > 64 ||
+      /[!?。！？,，;；\r\n]/u.test(from) ||
+      from.split(/\s+/u).length > 6 ||
+      !terms.some((t) => t.source === to) ||
+      from === to
+    )
+      return
+    const start = text.indexOf(from),
+      end = start + from.length
+    if (
+      start < 0 ||
+      start !== text.lastIndexOf(from) ||
+      edits.some((e) => start < e.end && end > e.start)
+    )
+      return
+    // Don't replace a syllable inside another Latin word.
+    if (
+      (/[\p{Script=Latin}\d]$/u.test(text.slice(0, start)) &&
+        /^[\p{Script=Latin}\d]/u.test(from)) ||
+      (/^[\p{Script=Latin}\d]/u.test(text.slice(end)) && /[\p{Script=Latin}\d]$/u.test(from))
+    )
+      return
+    edits.push({ start, end, to })
+  }
+  return edits.sort((a, b) => b.start - a.start)
+}
+export function applyNameEdits(text: string, edits: NameEdit[] = []) {
+  for (const e of edits) text = text.slice(0, e.start) + e.to + text.slice(e.end)
+  return text
+}
 export type Unit = { id: number; text: string; gap: number; duration: number }
 export interface Batch {
   lang: string
@@ -33,7 +76,9 @@ export function choose(tracks: Track[], lang: string) {
 export function joinText(a: string, b: string) {
   return (
     a +
-    (a && b && !/^[,.;:?!。，！、？\u3040-\u30ff\u3400-\u9fff]/.test(b) && !a.endsWith('-') ? ' ' : '') +
+    (a && b && !/^[,.;:?!。，！、？\u3040-\u30ff\u3400-\u9fff]/.test(b) && !a.endsWith('-')
+      ? ' '
+      : '') +
     b
   )
 }
@@ -74,7 +119,12 @@ export function parseJson3(events: any[]): Cue[] {
       part = ''
     for (const s of segs) {
       const at = t + Number(s.tOffsetMs) / 1000
-      if (part.trim() && at > start && at < end && (at - start >= 3 || /[.!?。！？]\s*$/.test(part))) {
+      if (
+        part.trim() &&
+        at > start &&
+        at < end &&
+        (at - start >= 3 || /[.!?。！？]\s*$/.test(part))
+      ) {
         raw.push({ start, end: at, text: part })
         part = ''
         start = at
@@ -156,7 +206,13 @@ export function deferTail(
   current: number,
 ) {
   const last = groups.at(-1)
-  if (!last || groups.length < 2 || last.first <= current || !next || next.rows[0].id !== last.last + 1)
+  if (
+    !last ||
+    groups.length < 2 ||
+    last.first <= current ||
+    !next ||
+    next.rows[0].id !== last.last + 1
+  )
     return
   const a = cues[last.last],
     b = cues[last.last + 1]
@@ -175,7 +231,10 @@ export function barriers(rows: Unit[]) {
   return rows
     .slice(1)
     .filter((r, k) =>
-      boundary({ start: 0, end: 0, text: rows[k].text }, { start: r.gap / 1000, end: 0, text: r.text }),
+      boundary(
+        { start: 0, end: 0, text: rows[k].text },
+        { start: r.gap / 1000, end: 0, text: r.text },
+      ),
     )
     .map((r) => r.id)
 }

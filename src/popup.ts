@@ -1,3 +1,4 @@
+import { contextMinutes } from './context'
 import { openAIPermission, service } from './providers'
 import { errors, isChinese, type Track } from './core'
 import {
@@ -209,13 +210,34 @@ async function switchProvider() {
 async function init() {
   await local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
   tab = (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id
-  const prefs = await local.get(['auto', 'mode', 'fonts', 'asr', 'sync'])
+  const prefs = await local.get([
+    'auto',
+    'mode',
+    'fonts',
+    'asr',
+    'sync',
+    'context',
+    'contextMinutes',
+  ])
   const sync = el<HTMLInputElement>('sync')
   sync.checked = prefs.sync !== false
   sync.onchange = () => void local.set({ sync: sync.checked })
   const asr = el<HTMLInputElement>('asr')
   asr.checked = prefs.asr !== false
   asr.onchange = () => void local.set({ asr: asr.checked })
+  const context = el<HTMLInputElement>('context')
+  const minutes = el<HTMLSelectElement>('contextMinutes')
+  function showContext() {
+    el('intervalRow').hidden = el('contextHint').hidden = !context.checked
+  }
+  context.checked = prefs.context !== false
+  minutes.value = String(contextMinutes(prefs.contextMinutes))
+  showContext()
+  context.onchange = () => {
+    showContext()
+    void local.set({ context: context.checked })
+  }
+  minutes.onchange = () => void local.set({ contextMinutes: Number(minutes.value) })
   setupFonts(prefs.fonts)
   auto.checked = prefs.auto !== false
   await showService()

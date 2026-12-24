@@ -14,6 +14,7 @@ import {
   type Group,
   type Batch,
 } from './core'
+import { VideoContext } from './context'
 import { display } from './display'
 import { defaultFonts, type Fonts } from './fonts'
 import { Speech, type Hooks } from './speech'
@@ -21,6 +22,10 @@ import { Ahead } from './ahead'
 import { SubtitleWait } from './wait'
 
 interface Pref {
+  context: boolean
+  contextMinutes: number
+  notified: boolean
+  model: string
   provider: string
   revision: string
   permitted: boolean
@@ -35,6 +40,8 @@ async function send(message: object) {
   try {
     return await chrome.runtime.sendMessage({
       ...message,
+      contextEnabled: pref.context,
+      model: pref.model,
       provider: pref.provider,
       revision: pref.revision,
     })
@@ -44,6 +51,10 @@ async function send(message: object) {
 }
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 let pref: Pref = {
+  context: true,
+  contextMinutes: 3,
+  notified: false,
+  model: '',
   auto: false,
   provider: 'deepseek',
   revision: '',
@@ -89,6 +100,52 @@ class Playback {
   retries = 0
   disposed = false
   notice = false
+  private title = ''
+  private resultEpoch = new WeakMap<Group, number>()
+  private summaryToken = crypto.randomUUID()
+  private context = new VideoContext(async (input) => {
+    if (
+      !this.valid ||
+      this.ad ||
+      !this.enabled ||
+      !pref.context ||
+      this.video.seeking ||
+      (this.video.paused && !this.wait.holding) ||
+      this.video.ended
+    )
+      return
+    const answer = await send({
+      type: 'summary',
+      input,
+      id: this.id,
+      token: this.summaryToken,
+      track: this.speech ? 'audio' : this.selected,
+    })
+    if (this.valid && !this.ad && this.enabled) return answer.data
+  })
+
+  private stopSummary() {
+    void send({ type: 'stopSummary', token: this.summaryToken })
+    this.summaryToken = crypto.randomUUID()
+    this.context.seek()
+  }
+
+  configureContext() {
+    if (this.context.enabled !== pref.context) this.stopSummary()
+    this.context.configure(pref.context, pref.contextMinutes)
+  }
+
+  invalidateContext() {
+    this.stopSummary()
+    this.context.reset()
+  }
+
+  private notifyContext() {
+    if (!pref.context || pref.notified) return
+    this.ui.contextNotice()
+    pref.notified = true
+    void send({ type: 'contextNotified', id: this.id })
+  }
   speech?: Speech | Ahead
   wait: SubtitleWait
   constructor(
@@ -96,6 +153,7 @@ class Playback {
     public player: HTMLElement,
     public video: HTMLVideoElement,
   ) {
+    this.configureContext()
     this.ui = display(player, () => this.toggle())
     this.ui.setFonts(pref.fonts)
     this.wait = new SubtitleWait(
@@ -126,6 +184,7 @@ class Playback {
     this.ui.message(errors[code] || '字幕暂不可用')
   }
   cancel() {
+    this.stopSummary()
     if (this.pending !== -1 || this.speech) void send({ type: 'stop', token: this.token })
     this.speech?.close()
     this.speech = undefined
@@ -138,7 +197,8 @@ class Playback {
   seek = () => {
     this.wait.reset()
     if (this.speech) this.reset()
-    if (this.pending >= 0) this.cancel()
+    else if (this.pending >= 0) this.cancel()
+    else this.stopSummary()
     this.ui.render('', '', pref.mode, this.cues.length > 0 && this.enabled)
     this.fill = true
   }
@@ -185,8 +245,10 @@ class Playback {
     )
   }
   startSpeech(lang: string) {
+    this.context.select('audio', this.title)
     const token = this.token
     const hooks: Hooks = {
+      context: this.context,
       valid: () =>
         this.valid &&
         this.token === token &&
@@ -194,7 +256,11 @@ class Playback {
         pref.asr &&
         !this.ad &&
         !this.video.seeking,
-      request: (payload) => send({ ...payload, id: this.id, token }),
+      request: (payload) => {
+        if ('type' in payload && (payload.type === 'recognize' || payload.type === 'translate'))
+          this.notifyContext()
+        return send({ ...payload, id: this.id, token })
+      },
       error: (code) => {
         if (this.token !== token) return
         this.reset()
@@ -238,6 +304,7 @@ class Playback {
         if (!this.valid || this.token !== token) return
       }
       if (meta.error) return this.tell(meta.error === 'loading' ? 'read' : meta.error)
+      this.title = meta.title || ''
       this.tracks = meta.tracks
       const auto = choose(this.tracks, meta.lang)
       if (auto === 'chinese') return this.tell(auto)
@@ -255,6 +322,7 @@ class Playback {
       if (data.error) return this.tell(data.error)
       const cues = data.events ? parseJson3(data.events) : clean(data.cues || [])
       if (!cues.length) return this.tell('read')
+      this.context.select(target.id, this.title)
       this.cues = cues
       this.source = data.source
       let i = 0
@@ -276,8 +344,10 @@ class Playback {
     const token = this.token
     this.pending = index
     const first = batch.rows[0].id
+    this.notifyContext()
+    const epoch = this.context.epoch
     const previous = [...new Set([this.results.get(first - 2), this.results.get(first - 1)])]
-      .filter(Boolean)
+      .filter((g) => g && this.resultEpoch.get(g) === epoch)
       .map((g) => g!.zh)
     const answer = await send({
       type: 'translate',
@@ -286,9 +356,11 @@ class Playback {
       token,
       batch,
       previous,
+      context: this.context.hints(this.cues[first].start),
     })
     if (!this.valid || token !== this.token) return
     this.pending = -1
+    if (answer.error === 'stale' || epoch !== this.context.epoch) return
     const error = answer.error
     if (error) {
       if (
@@ -322,7 +394,25 @@ class Playback {
       this.owner.fill(index + 1, carry.last.first, carry.last.last + 1)
     }
     for (const g of groups) {
+      this.resultEpoch.set(g, epoch)
       for (let k = g.first; k <= g.last; k++) this.results.set(k, g)
+    }
+    const last = groups.at(-1)?.last
+    if (
+      last !== undefined &&
+      !this.ad &&
+      !this.video.seeking &&
+      (!this.video.paused || this.wait.holding)
+    ) {
+      this.context.record({
+        start: this.cues[first].start,
+        end: this.cues[last].end,
+        text: this.cues
+          .slice(first, last + 1)
+          .map((c) => c.text)
+          .join(' '),
+        zh: groups.map((g) => g.zh).join(' '),
+      })
     }
     this.status = 'ready'
   }
@@ -454,6 +544,8 @@ async function refresh() {
   pref = next
   loaded = true
   if (current) {
+    current.configureContext()
+    current.invalidateContext()
     if (changedAuto) current.enabled = next.auto
     current.reset()
     bufferSetting(current.enabled)
@@ -462,9 +554,17 @@ async function refresh() {
 }
 chrome.runtime.onMessage.addListener((m, _s, reply) => {
   if (m.type === 'refresh') void refresh()
-  // Successful playback keeps all completed and in-flight work on model changes.
-  if (m.type === 'modelChanged' && pref.provider === 'openai' && current?.status === 'model')
-    current.reset()
+  // Retain completed subtitles. New requests must not use the previous model's context.
+  if (m.type === 'contextSetting') {
+    pref.context = m.enabled
+    pref.contextMinutes = m.minutes
+    current?.configureContext()
+  }
+  if (m.type === 'modelChanged' && pref.provider === 'openai') {
+    pref.model = m.model
+    current?.invalidateContext()
+    if (current?.status === 'model') current.reset()
+  }
   if (m.type === 'syncSetting') {
     pref.sync = m.enabled
     bufferSetting(current?.enabled)

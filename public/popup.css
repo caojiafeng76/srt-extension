@@ -54,7 +54,7 @@ footer,
   gap: 8px;
 }
 header {
-  padding: 9px 17px 7px;
+  padding: 7px 17px 5px;
 }
 h1 {
   font-size: 19px;
@@ -96,10 +96,10 @@ header span {
   transform: translateX(13px);
 }
 main {
-  padding: 0 17px 8px;
+  padding: 0 17px 6px;
 }
 .poster {
-  height: 102px;
+  height: 90px;
   position: relative;
   border-radius: 13px;
   overflow: hidden;
@@ -151,12 +151,12 @@ main {
   padding: 3px;
   border-radius: 10px;
   background: #e8eeed;
-  margin: 7px 0 8px;
+  margin: 6px 0;
 }
 .modes button {
   flex: 1;
   border-radius: 8px;
-  padding: 7px 0;
+  padding: 5px 0;
   color: #435960;
 }
 .modes button[aria-pressed='true'] {
@@ -168,7 +168,7 @@ main {
 .fonts {
   display: grid;
   gap: 5px;
-  margin-bottom: 10px;
+  margin-bottom: 7px;
 }
 #resetFonts {
   margin-left: auto;
@@ -248,7 +248,7 @@ main {
   padding: 0;
 }
 section {
-  padding: 0 1px 9px;
+  padding: 0 1px 5px;
   border-bottom: 1px solid #dce3e2;
 }
 .now {
@@ -263,6 +263,34 @@ section {
   padding: 3px 0;
   border-top: 1px solid #dce3e2;
 }
+.context-row {
+  display: flex;
+  align-items: center;
+  font-size: 12px;
+  padding: 3px 0;
+  border-top: 1px solid #dce3e2;
+  min-height: 29px;
+}
+.context-row label {
+  cursor: pointer;
+}
+#intervalRow {
+  margin-left: auto;
+  color: #577177;
+}
+#contextMinutes {
+  padding: 1px 3px;
+  margin: 0 9px 0 3px;
+  color: #175a5c;
+}
+#intervalRow[hidden] + input {
+  margin-left: auto;
+}
+#contextHint {
+  margin: 0 0 4px;
+  font-size: 11px;
+}
+#context,
 #asr,
 #sync {
   accent-color: #226e6f;
@@ -310,7 +338,7 @@ select {
   font-size: 12px;
 }
 form {
-  padding-top: 9px;
+  padding-top: 6px;
 }
 .services,
 .services label {
@@ -340,7 +368,7 @@ form {
   font-weight: 400;
 }
 .row {
-  margin-top: 7px;
+  margin-top: 5px;
 }
 #key {
   width: 0;
@@ -348,21 +376,21 @@ form {
   border: 1px solid #cddbd9;
   border-radius: 8px;
   background: #fff;
-  padding: 9px;
+  padding: 7px;
   font-family: inherit;
 }
 #save {
   background: #175a5c;
   color: #fff;
   border-radius: 8px;
-  padding: 10px 17px;
+  padding: 8px 17px;
   font-weight: 600;
 }
 #save:hover {
   background: #144748;
 }
 p {
-  margin: 7px 0 10px;
+  margin: 5px 0 6px;
   color: #566d74;
   font-size: 12px;
 }

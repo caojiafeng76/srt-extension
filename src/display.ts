@@ -32,7 +32,10 @@ export function display(player: HTMLElement, toggle: () => void) {
   orig.dir = 'auto'
   zh.className = 'zh'
   zh.lang = 'zh-Hans'
-  root.append(style, section, toast)
+  const note = document.createElement('aside')
+  note.style.cssText = 'top:auto;bottom:32%;font-size:13px'
+  note.role = 'status'
+  root.append(style, section, toast, note)
   const sheet = document.createElement('style')
   sheet.textContent = `
  #movie_player.sm-using .ytp-caption-window-container{visibility:hidden!important}
@@ -70,6 +73,13 @@ export function display(player: HTMLElement, toggle: () => void) {
         button.ariaLabel = label
         button.setAttribute('aria-pressed', String(on))
       }
+    },
+    contextNotice() {
+      note.textContent =
+        '上下文感知已开启。视频标题和部分字幕或转写将发给所选服务商生成摘要和术语表，可能额外计费。可在双幕设置中关闭。'
+      setTimeout(() => {
+        note.textContent = ''
+      }, 6000)
     },
     message(text: string) {
       clearTimeout(timeout)

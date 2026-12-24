@@ -1,10 +1,11 @@
 import { encodePCM, mono16, sampleRate, Segmenter } from './audio'
-import { rangeBatch, type Cue } from './core'
+import { applyNameEdits, rangeBatch, type Cue } from './core'
 import { Speech, type Hooks } from './speech'
 import type { SubtitleWait } from './wait'
 
 export interface TimedLine extends Cue {
   zh: string
+  epoch?: number
 }
 
 export function splitAhead(channels: Float32Array[], start: number, from: number) {
@@ -140,12 +141,23 @@ export class Ahead {
       }
       const { pcm, start, end } = this.queue[0]
       if (end > this.video.currentTime) {
-        const reply = await this.hooks.request({ type: 'recognize', pcm: encodePCM(pcm) })
+        const context = this.hooks.context
+        const epoch = context?.epoch
+        const reply = await this.hooks.request({
+          type: 'recognize',
+          pcm: encodePCM(pcm),
+          context: context?.hints(start, true),
+        })
         if (!this.active()) return
+        if (reply.error === 'stale' || context?.epoch !== epoch) {
+          this.queue.shift()
+          this.covered = this.queue[0]?.start ?? this.cursor
+          return
+        }
         if (reply.error) return this.hooks.error(reply.error)
         if (reply.text && end > this.video.currentTime) {
           const cue = { start, end, text: reply.text }
-          const before = this.lines.slice(-2).filter((c) => start - c.end < 12)
+          const before = this.lines.slice(-2).filter((c) => c.epoch === epoch && start - c.end < 12)
           const batch = rangeBatch(
             [...before, cue],
             before.length,
@@ -157,12 +169,20 @@ export class Ahead {
             track: 'audio',
             batch,
             previous: before.map((c) => c.zh),
+            context: context?.hints(start, true),
           })
           if (!this.active()) return
-          if (result.error) return this.hooks.error(result.error)
-          this.lines.push({ ...cue, zh: result.groups[0].zh })
-          this.lines = this.lines.slice(-14)
-          this.completed++
+          if (result.error !== 'stale' && context?.epoch === epoch) {
+            if (result.error) return this.hooks.error(result.error)
+            if (end > this.video.currentTime) {
+              const { zh, edits } = result.groups[0]
+              cue.text = applyNameEdits(cue.text, edits)
+              context?.record({ ...cue, zh })
+              this.lines.push({ ...cue, zh, epoch })
+              this.lines = this.lines.slice(-14)
+              this.completed++
+            }
+          }
         }
       }
       this.queue.shift()

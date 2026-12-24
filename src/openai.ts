@@ -26,6 +26,39 @@ const format = {
   },
 }
 
+function pairs(first: string, second: string) {
+  return {
+    type: 'array',
+    items: {
+      type: 'object',
+      additionalProperties: false,
+      required: [first, second],
+      properties: { [first]: { type: 'string' }, [second]: { type: 'string' } },
+    },
+  }
+}
+const formats = {
+  subtitles: format,
+  speech: {
+    ...format,
+    name: 'speech_subtitles',
+    schema: {
+      ...format.schema,
+      required: ['groups', 'corrections'],
+      properties: { ...format.schema.properties, corrections: pairs('from', 'to') },
+    },
+  },
+  summary: {
+    ...format,
+    name: 'video_summary',
+    schema: {
+      ...format.schema,
+      required: ['summary', 'terms'],
+      properties: { summary: { type: 'string' }, terms: pairs('source', 'target') },
+    },
+  },
+}
+
 // Never surface arbitrary server error text (it may include credentials).
 export async function openAIError(response: Response, audio = false) {
   const { status } = response
@@ -62,6 +95,7 @@ export async function openAITranslation(
   input: string,
   key: string,
   signal: AbortSignal,
+  kind: keyof typeof formats = 'subtitles',
 ): Promise<string | undefined> {
   const response = await fetch(openAIOrigin + '/v1/responses', {
     method: 'POST',
@@ -75,7 +109,7 @@ export async function openAITranslation(
       input,
       store: false,
       reasoning: { effort: model === luna ? 'none' : 'low' },
-      text: { format },
+      text: { format: formats[kind] },
       max_output_tokens: 3500,
     }),
   }).catch(() => {

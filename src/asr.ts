@@ -1,3 +1,4 @@
+import type { VideoHints } from './context'
 import { openAIOrigin } from './providers'
 import { openAIError } from './openai'
 import { wave } from './audio'
@@ -7,11 +8,23 @@ export async function recognize(
   key: string,
   signal: AbortSignal,
   provider = 'deepseek',
+  context?: VideoHints,
 ) {
   const body = new FormData()
   body.append('file', wave(pcm), 'speech.wav')
   const openAI = provider === 'openai'
-  if (openAI) body.append('model', 'gpt-transcribe')
+  if (openAI) {
+    body.append('model', 'gpt-transcribe')
+    if (context) {
+      const prompt = [context.title, context.summary, context.recent]
+        .filter(Boolean)
+        .join(' ')
+        .replace(/[<>\r\n]/gu, ' ')
+        .slice(0, 480)
+      if (prompt) body.append('prompt', prompt)
+      for (const term of context.terms) body.append('keywords[]', term.source)
+    }
+  }
   signal.throwIfAborted()
   let response: Response
   try {

@@ -1,5 +1,6 @@
 import { Segmenter, encodePCM, mono16, sampleRate } from './audio'
-import { rangeBatch, type Cue } from './core'
+import { applyNameEdits, rangeBatch, type Cue } from './core'
+import type { VideoContext } from './context'
 import type { SubtitleWait } from './wait'
 
 // Chromium exposes decoded audio frames in the window's isolated script world.
@@ -15,6 +16,7 @@ declare const MediaStreamTrackProcessor: new (options: { track: MediaStreamTrack
 }
 type Chunk = { id: number; pcm: Int16Array; end: number; seconds: number; created: number }
 export interface Hooks {
+  context?: VideoContext
   valid: () => boolean
   request: (payload: object) => Promise<any>
   error: (code: string) => void
@@ -24,6 +26,7 @@ export class Speech {
   private reader?: ReadableStreamDefaultReader<Frame>
   private split = new Segmenter()
   private queue: Chunk[] = []
+  private historyEpoch = 0
   private history: Cue[] = []
   private previous: string[] = []
   private busy = false
@@ -158,9 +161,20 @@ export class Speech {
         const chunk = this.queue.shift()!
         const { pcm, seconds, end, created } = chunk
         if (this.stale(chunk) || performance.now() - created > 12000) continue
-        const response = await this.hooks.request({ type: 'recognize', pcm: encodePCM(pcm) })
+        const context = this.hooks.context
+        const epoch = context?.epoch ?? 0
+        const start = Math.max(0, end - seconds * this.video.playbackRate)
+        const response = await this.hooks.request({
+          type: 'recognize',
+          pcm: encodePCM(pcm),
+          context: context?.hints(start, true),
+        })
         if (!this.active()) return
         if (this.stale(chunk)) continue
+        if (response.error === 'stale' || epoch !== (context?.epoch ?? 0)) {
+          if (this.waiting === chunk) this.wait?.finish()
+          continue
+        }
         if (response.error) return this.hooks.error(response.error)
         const text: string = response.text
         if (!text) {
@@ -168,8 +182,12 @@ export class Speech {
           continue
         }
         if (!this.wait) this.pending = text
-        const cue = { text, start: Math.max(0, end - seconds * this.video.playbackRate), end }
-        if (this.history.length && cue.start - this.history.at(-1)!.end > 5) {
+        const cue = { text, start, end }
+        if (
+          this.historyEpoch !== epoch ||
+          (this.history.length && cue.start - this.history.at(-1)!.end > 5)
+        ) {
+          this.historyEpoch = epoch
           this.history = []
           this.previous = []
         }
@@ -184,11 +202,19 @@ export class Speech {
           track: 'audio',
           batch,
           previous: this.previous,
+          context: context?.hints(start, true),
         })
         if (!this.active()) return
         if (this.stale(chunk)) continue
+        if (result.error === 'stale' || epoch !== (context?.epoch ?? 0)) {
+          this.pending = ''
+          if (this.waiting === chunk) this.wait?.finish()
+          continue
+        }
         if (result.error) return this.hooks.error(result.error)
         const zh = result.groups[0].zh
+        cue.text = applyNameEdits(text, result.groups[0].edits)
+        context?.record({ ...cue, zh })
         this.history = [...this.history, cue].slice(-2)
         this.previous = [...this.previous, zh].slice(-2)
         this.pending = ''
@@ -198,7 +224,7 @@ export class Speech {
         const duration = reading
           ? Math.min(3000, Math.max(1000, zh.length * 160))
           : Math.max(2500, seconds * 1000)
-        this.shown = { original: text, zh, until: performance.now() + duration }
+        this.shown = { original: cue.text, zh, until: performance.now() + duration }
       }
     } catch {
       if (this.active()) this.hooks.error('network')

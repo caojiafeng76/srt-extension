@@ -1,4 +1,5 @@
 import { test, expect, afterEach, mock, spyOn } from 'bun:test'
+import { VideoContext } from '../src/context'
 import { Speech } from '../src/speech'
 import { Ahead } from '../src/ahead'
 import { SubtitleWait } from '../src/wait'
@@ -95,6 +96,90 @@ function setup() {
     buffer: () => (buffered = true),
   }
 }
+
+test('实时专名同步显示，关闭增强后不传递旧术语或历史', async () => {
+  const s = setup()
+  const context = new VideoContext(async () => undefined)
+  context.select('audio', 'PyTorch tutorial')
+  const batches: any[] = []
+  const speech = new Speech(
+    s.media,
+    {
+      ...s.hooks,
+      context,
+      request: async (m: any) => {
+        if (m.type === 'recognize') return { text: 'pie torch' }
+        batches.push(m)
+        return {
+          groups: [
+            { zh: 'PyTorch', edits: context.enabled ? [{ start: 0, end: 9, to: 'PyTorch' }] : [] },
+          ],
+        }
+      },
+    },
+    'en',
+  )
+  speech.tick()
+  async function speak() {
+    await s.frames(1)
+    await s.frames(0.7, false)
+    return speech.tick()
+  }
+  expect((await speak()).original).toBe('PyTorch')
+  await speak()
+  expect(batches[1].batch.before).toEqual(['PyTorch'])
+  context.configure(false, 3)
+  expect((await speak()).original).toBe('pie torch')
+  expect(batches[2].previous).toEqual([])
+  expect(batches[2].batch.before).toEqual([])
+  expect(batches[2].context).toBeUndefined()
+  speech.close()
+  s.wait.dispose()
+})
+
+for (const stage of ['recognize', 'translate', 'completed'])
+  test('预读中关闭上下文不会重发音频 ' + stage, async () => {
+    const s = setup()
+    s.buffer()
+    const context = new VideoContext(async () => undefined)
+    context.select('audio', 'Lecture')
+    const calls: string[] = []
+    const pending = Promise.withResolvers<void>()
+    const ahead = new Ahead(
+      s.media,
+      {
+        ...s.hooks,
+        context,
+        request: async (m: any) => {
+          if (m.type === 'ahead') return s.hooks.request(m)
+          calls.push(m.type)
+          if (stage === m.type) await pending.promise
+          return m.type === 'recognize'
+            ? { text: 'pie torch' }
+            : { groups: [{ zh: '译文', edits: [{ start: 0, end: 9, to: 'PyTorch' }] }] }
+        },
+      },
+      'en',
+      s.wait,
+      () => {},
+    )
+    ahead.tick()
+    await settle()
+    ahead.tick()
+    await settle()
+    context.configure(false, 3)
+    pending.resolve()
+    await settle()
+    for (let i = 0; i < 3; i++) {
+      ahead.tick()
+      await settle()
+    }
+    expect(calls.filter((c) => c === 'recognize')).toHaveLength(1)
+    expect(ahead.tick().original).toBe(stage === 'completed' ? 'PyTorch' : '')
+    expect(s.error).not.toHaveBeenCalled()
+    ahead.close()
+    s.wait.dispose()
+  })
 
 test('实时识别在自然停顿时暂停，等待和阅读期间保持连接，恢复时清屏', async () => {
   const s = setup()

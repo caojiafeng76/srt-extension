@@ -11,11 +11,16 @@ sample='UF8uR6Z6KLc'
 mock="""() => {
   self.calls=0
   self.asrCalls=0
+  self.summaries=[]
+  self.translations=[]
+  self.hints=[]
+  self.textSize=0
   self.fetch=async(url,options)=>{
     const openai=url.startsWith('https://api.openai.com/')
     if (options.headers.Authorization!=='Bearer '+(openai?'sk-test-openai-only':'sk-simulation-only')) throw Error('wrong service key')
     if(url==='https://api.deepseek.com/v1/tools/asr'||url==='https://api.openai.com/v1/audio/transcriptions'){
       if(openai && options.body.get('model')!=='gpt-transcribe') throw Error('wrong speech model')
+      self.hints.push({openai,prompt:options.body.get('prompt'),keywords:options.body.getAll('keywords[]')})
       const file=options.body.get('file')
       if(file.type!=='audio/wav'||file.size>192044||file.size<300)throw Error('ASR request')
       const data=new Int16Array(await file.arrayBuffer(),44)
@@ -27,11 +32,26 @@ mock="""() => {
         await new Promise(resolve=>self.releaseAudio=resolve)
       }
       await new Promise(r=>setTimeout(r,self.asrDelay??100))
+      if(self.termTest) return Response.json({text:++self.termCount===1?
+        'This is a long introductory lesson about the PyTorch machine learning library.':'We use pie torch.'})
       return Response.json({text:'Spoken line '+id,duration_ms:data.length/16})
     }
     if(url!==(openai?'https://api.openai.com/v1/responses':'https://api.deepseek.com/chat/completions'))throw Error("unexpected destination")
     const b=JSON.parse(options.body)
-    const {rows}=JSON.parse(openai?b.input:b.messages[1].content)
+    const input=JSON.parse(openai?b.input:b.messages[1].content)
+    self.textSize+=JSON.stringify(input).length
+    if(input.excerpt){
+      self.summaries.push(input)
+      if(self.holdSummary){
+        self.holdSummary=false
+        await new Promise(resolve=>self.releaseSummary=resolve)
+      }
+      const content=JSON.stringify({summary:'Topic '+self.summaries.length,terms:[{source:'PyTorch',target:'PyTorch'}]})
+      if(openai)return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:content}]}]})
+      return Response.json({choices:[{finish_reason:'stop',message:{content}}]})
+    }
+    self.translations.push(input)
+    const {rows}=input
     if (rows.some(row=>row.text===self.forbiddenLine)) self.staleTranslation=true
     self.lastModel=b.model
     self.calls++
@@ -42,8 +62,13 @@ mock="""() => {
       groups.push({first:row.text==='forward to seeing you.'?row.id-1:row.id,last:row.id,zh:row.text==='forward to seeing you.'?'我很期待见到你。':'模拟翻译 '+row.id})
     }
     await new Promise(r=>setTimeout(r,self.delay??150))
-    if(openai)return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({groups})}]}]})
-    return Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify({groups})}}]})
+    const result={groups}
+    if(self.termTest && input.context?.terms.some(t=>t.source==='PyTorch') && rows[0].text==='We use pie torch.'){
+      result.corrections=[{from:'pie torch',to:'PyTorch'}]
+      groups[0].zh='我们用 PyTorch。'
+    }
+    if(openai)return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(result)}]}]})
+    return Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify(result)}}]})
   }
 }"""
 with sync_playwright() as p:
@@ -127,7 +152,7 @@ with sync_playwright() as p:
         movie.getPlayerResponse=()=>{
           const id=new URL(location.href).searchParams.get("v")
           const lang=id==="YYYYYYYYYYY"?"zh":"en"
-          return {playabilityStatus:{status:'OK'},videoDetails:{videoId:id,isLive:id==="LLLLLLLLLLL"},captions:{playerCaptionsTracklistRenderer:{captionTracks:id==="NNNNNNNNNNN"&&!window.lateCC?[]:[{baseUrl:location.origin+"/api/timedtext?v="+id,languageCode:lang,kind:"asr",vssId:'a.'+lang}]}}}
+          return {playabilityStatus:{status:'OK'},videoDetails:{videoId:id,title:'PyTorch Tutorial',isLive:id==="LLLLLLLLLLL"},captions:{playerCaptionsTracklistRenderer:{captionTracks:id==="NNNNNNNNNNN"&&!window.lateCC?[]:[{baseUrl:location.origin+"/api/timedtext?v="+id,languageCode:lang,kind:"asr",vssId:'a.'+lang}]}}}
         }
         const id=movie.getPlayerResponse().videoDetails.videoId
         if(id==='NNNNNNNNNNN'||id.startsWith('SSSSSSSSSS')){
@@ -183,7 +208,13 @@ with sync_playwright() as p:
                 'onTap':{'innertubeCommand':{'watchEndpoint':endpoint}},
                 'item':{'timelineItemViewModel':{'contentItems':[item]}}}})
         ctx.route('https://www.youtube.com/youtubei/v1/get_panel',panel)
+        assert popup.locator('#context').is_checked() and popup.input_value('#contextMinutes')=='3'
+        sw.evaluate('self.holdSummary=true')
         assert load(sample)=='ready'
+        assert sw.evaluate('self.translations[0].context.title')=='PyTorch Tutorial'
+        tab.wait_for_timeout(200)
+        assert sw.evaluate('self.summaries.length')==1
+        sw.evaluate('self.releaseSummary()')
         zh=tab.locator('.sm-layer .zh')
         assert zh.text_content()=='我很期待见到你。'
         assert tab.locator('.sm-layer .orig').text_content()=='I’m looking forward to seeing you.'
@@ -301,6 +332,7 @@ with sync_playwright() as p:
         assert tab.locator('.sm-layer .orig').text_content()=='Spoken line 1'
         assert zh.text_content()=='模拟翻译 0'
         assert sw.evaluate('self.asrCalls')==1
+        assert sw.evaluate('self.hints[0].prompt') is None
         assert tab.evaluate('video.paused && stops.length===2'),tab.evaluate('stops')
         sw.evaluate('self.asrDelay=2400')
         tab.wait_for_function('stops.length===2 && stops[1].ms>0',timeout=4500)
@@ -495,6 +527,7 @@ with sync_playwright() as p:
         popup.locator('#asr').check()
         assert wait_status()=='speaking'
         assert sw.evaluate('self.lastModel')=='gpt-6-luna'
+        assert 'PyTorch Tutorial' in sw.evaluate('self.hints[0].prompt')
         tab.evaluate('video.pause()')
         tab.goto('https://www.youtube.com/watch?v=NNNNNNNNNNN&buffer=1')
         assert wait_status()=='speaking'
@@ -542,6 +575,14 @@ with sync_playwright() as p:
         assert popup.input_value('#provider')=='openai' and popup.input_value('#model')=='gpt-6.2-sol'
         assert popup.input_value('#key')=='' and popup.locator('#remove').is_visible()
         assert load(sample)=='ready' and sw.evaluate('self.lastModel')=='gpt-6.2-sol'
+        sw.evaluate('self.termTest=true;self.termCount=0')
+        tab.goto('https://www.youtube.com/watch?v=NNNNNNNNNNN&buffer=1')
+        tab.locator('.sm-layer .orig',has_text='We use PyTorch.').wait_for(timeout=12000)
+        assert tab.locator('.sm-layer .zh').text_content()=='我们用 PyTorch。'
+        assert sw.evaluate("self.hints.some(x=>x.keywords.includes('PyTorch'))")
+        assert sw.evaluate("self.summaries.filter(x=>x.excerpt.includes('introductory')).length===1")
+        sw.evaluate('self.termTest=false')
+        assert load(sample)=='ready'
         popup.once('dialog',lambda dialog:dialog.accept())
         popup.click('#remove')
         assert wait_status()=='missing'
@@ -549,5 +590,47 @@ with sync_playwright() as p:
         assert wait_status()=='ready'
         assert sw.evaluate("async()=>{const p=await chrome.storage.local.get(null);return p.key==='sk-simulation-only'&&!p.openaiKey}")
         print('OpenAI smoke OK',flush=True)
+        # Check the overlay against another time range without reading a real video.
+        timeline={"events":[{"tStartMs":t*1000,"dDurationMs":2000,"segs":[{"utf8":s}]}
+                            for t,s in [(10,'PyTorch.'),(100,'An example.'),(190,'A new topic.'),(310,'Another sentence.'),(550,'Last.')]]}
+        ctx.route('https://www.youtube.com/api/timedtext?v=CCCCCCCCCCC*',lambda r:r.fulfill(json=timeline))
+        initial=sw.evaluate('self.summaries.length')
+        assert load('CCCCCCCCCCC')=='ready'
+        def jump(t):
+            tab.evaluate("t=>{video.dataset.time=t;video.dispatchEvent(new Event('seeking'));video.dispatchEvent(new Event('seeked'))}",t)
+            tab.wait_for_timeout(650)
+        jump(100)
+        assert sw.evaluate('self.translations.at(-1).context.terms[0].source')=='PyTorch'
+        jump(190)
+        assert sw.evaluate('self.summaries.length')==initial+2
+        jump(10)
+        assert sw.evaluate('self.summaries.length')==initial+2
+        popup.select_option('#contextMinutes','1')
+        tab.wait_for_timeout(300)
+        assert sw.evaluate('self.summaries.length')==initial+2
+        jump(310)
+        assert sw.evaluate('self.summaries.length')==initial+3
+        popup.locator('#context').uncheck()
+        assert popup.locator('#contextMinutes').is_hidden()
+        tab.wait_for_timeout(300)
+        jump(550)
+        assert sw.evaluate('self.translations.at(-1).context===undefined')
+        assert sw.evaluate('self.summaries.length')==initial+3
+        print('Context smoke OK',sw.evaluate('({translations:calls,summaries:summaries.length,asr:asrCalls,chars:textSize})'),flush=True)
+        ctx.close()
+        open_fixture()
+        assert not popup.locator('#context').is_checked()
+        assert popup.input_value('#contextMinutes')=='1'
+        assert load('CCCCCCCCCCC')=='ready'
+        assert sw.evaluate('self.summaries.length===0 && !self.translations[0].context')
+        # Simulate an upgrade with an existing key, without opening the popup.
+        popup.close()
+        tab.goto('about:blank')
+        sw.evaluate("chrome.storage.local.remove(['context','contextMinutes','contextNotified'])")
+        assert load('UUUUUUUUUUU')=='ready'
+        tab.wait_for_timeout(350)
+        assert sw.evaluate("self.summaries.length===1 && self.translations.at(-1).context.title==='PyTorch Tutorial'")
+        assert tab.locator('.sm-layer aside',has_text='上下文感知已开启').is_visible()
+        print('Upgrade and context correction OK',flush=True)
     ctx.close()
 profile.cleanup()

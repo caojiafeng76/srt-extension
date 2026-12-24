@@ -25,7 +25,9 @@ export async function youtube(id: string, trackId: string) {
     auto: t.kind === 'asr',
   }))
   const audio = cc?.audioTracks ?? []
-  const original = audio.find((a: any) => a.audioTrackId?.endsWith('.4'))?.audioTrackId?.split('.')[0]
+  const original = audio
+    .find((a: any) => a.audioTrackId?.endsWith('.4'))
+    ?.audioTrackId?.split('.')[0]
   const defaultLang =
     source[audio[cc?.defaultAudioTrackIndex ?? 0]?.defaultCaptionTrackIndex]?.languageCode
   const asr = tracks.filter((t) => t.auto)
@@ -43,7 +45,9 @@ export async function youtube(id: string, trackId: string) {
       response.playabilityStatus?.status === 'OK' &&
       !player.classList.contains('ad-showing') &&
       !player.classList.contains('ad-interrupting')
-    return { tracks, lang, canListen }
+    const title =
+      typeof video.title === 'string' ? video.title.replace(/\s+/gu, ' ').trim().slice(0, 160) : ''
+    return { tracks, lang, canListen, title }
   }
   const index = tracks.findIndex((t) => t.id === trackId)
   const track = source[index]
@@ -105,7 +109,8 @@ export async function youtube(id: string, trackId: string) {
       .map((c: any) => c?.updateEngagementPanelContentCommand ?? c?.showEngagementPanelEndpoint)
       .find(
         (c: any) =>
-          (c?.contentSourcePanelIdentifier?.tag ?? c?.identifier?.tag) === 'PAmodern_transcript_view',
+          (c?.contentSourcePanelIdentifier?.tag ?? c?.identifier?.tag) ===
+          'PAmodern_transcript_view',
       )
     const params = panelCommand?.globalConfiguration?.params
     const version = (window as any).ytcfg?.get('INNERTUBE_CLIENT_VERSION')
@@ -124,7 +129,8 @@ export async function youtube(id: string, trackId: string) {
       const lines: Cue[] = []
       function visit(obj: any) {
         if (!obj || typeof obj !== 'object') return
-        if (obj.macroMarkersPanelItemViewModel) readMarker(obj.macroMarkersPanelItemViewModel, lines)
+        if (obj.macroMarkersPanelItemViewModel)
+          readMarker(obj.macroMarkersPanelItemViewModel, lines)
         else for (const child of Object.values(obj)) visit(child)
       }
       if (res.ok) visit(await res.json())

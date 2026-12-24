@@ -155,6 +155,18 @@
         <label class="speech-switch"
           >无字幕时自动识别语音<input id="asr" type="checkbox" checked
         /></label>
+        <div class="context-row">
+          <label for="context">上下文感知</label>
+          <label id="intervalRow">更新间隔
+            <select id="contextMinutes">
+              <option value="1">1 分钟</option>
+              <option value="3" selected>3 分钟</option>
+              <option value="5">5 分钟</option>
+            </select>
+          </label>
+          <input id="context" type="checkbox" aria-describedby="contextHint" checked />
+        </div>
+        <small id="contextHint">将标题和部分字幕或转写发给服务商，可能额外计费。</small>
         <div class="now">
           <i></i><b id="status">打开 YouTube 视频即可使用</b><button id="toggle" hidden>关闭</button>
         </div>
