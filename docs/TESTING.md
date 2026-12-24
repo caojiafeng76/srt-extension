@@ -1,6 +1,6 @@
 # 双幕测试记录
 
-## 上下文感知（本地开发版）
+## 0.6.0 上下文感知
 
 - **通过**　`bun run check`、`bun run test`、`bun run build`。82 项测试共 754 次断言。按媒体时间模拟连续一小时，1、3、5 分钟三档分别提交 60、20、12 次摘要。回看、跳过整段、同段失败均未引起补发。切换话题后使用新摘要，回看时只取落点之前的背景。
 - **通过**　用独立 Chromium 1259 配置加载 `dist`，将 `CHROMIUM` 指向该浏览器的可执行文件后运行 `python -X utf8 tests/browser.py`。覆盖 DeepSeek、OpenAI、三种字幕显示模式、实时语音和预读。旧设置默认开启，首次播放出现提示。修改间隔不会立即补发。关闭并重启后保持关闭，保留所选间隔。
@@ -20,7 +20,7 @@
 
 **未实测**　未使用真实密钥、真实 YouTube 视频或实际付费接口。原生授权弹窗由测试夹具模拟。真实延迟、账单以及多义词、专名和话题切换的翻译质量仍需用同一模型、同一视频片段和音频做开关对照。
 
-## OpenAI 接入（本地开发版）
+## 0.6.0 OpenAI 接入
 
 - `bun run check`、`bun run test` 和 `bun run build` 通过。63 项测试共 661 次断言，包含 15 项新增测试。覆盖两款翻译模型、结构化响应、转写表单、拒答、截断重试、取消和错误分类。
 - 用独立 Chromium 配置加载 `dist`，运行 `python -X utf8 tests/browser.py`。DeepSeek 和 OpenAI 两组均通过。使用固定字幕、合成音频和模拟响应，屏蔽两个 API 域名。验证两家密钥独立、切换模型时保留预译字幕、实时识别、音频预读、重启保留设置和鉴权失败隔离。特意延迟一次转写，切换服务商后再返回，确认原请求已取消且未继续翻译。
@@ -106,7 +106,7 @@ bun run package
 python -m pip install playwright
 python -m playwright install chromium
 $env:CHROMIUM = python -c "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()"
-Expand-Archive -LiteralPath release/shuangmu-0.5.1.zip -DestinationPath .work/package-check -Force
+Expand-Archive -LiteralPath release/shuangmu-0.6.0.zip -DestinationPath .work/package-check -Force
 $env:EXTENSION_DIR = (Resolve-Path .work/package-check).Path
 python -X utf8 tests/browser.py
 python -X utf8 tests/browser.py mPZkdNFkNps pTB0EiLXUC8 UF8uR6Z6KLc

@@ -1,12 +1,12 @@
 # 双幕 · YouTube 字幕翻译
 
-[GitHub 下载](https://github.com/caojiafeng76/srt-extension/releases/download/v0.5.1/shuangmu-0.5.1.zip) · [Gitee 下载](https://gitee.com/caojiafeng/srt-extension/releases/download/v0.5.1/shuangmu-0.5.1.zip) · [隐私政策](PRIVACY.md) · [反馈问题](https://github.com/caojiafeng76/srt-extension/issues)
+[GitHub 下载](https://github.com/caojiafeng76/srt-extension/releases/download/v0.6.0/shuangmu-0.6.0.zip) · [Gitee 下载](https://gitee.com/caojiafeng/srt-extension/releases/download/v0.6.0/shuangmu-0.6.0.zip) · [隐私政策](PRIVACY.md) · [反馈问题](https://github.com/caojiafeng76/srt-extension/issues)
 
 在 Chrome 桌面版观看 YouTube 普通视频和直播回放。双幕优先读取人工字幕或 YouTube 自动字幕，用自己的 DeepSeek 或 OpenAI API Key 生成按语义断句的简体中文。没有字幕轨时，默认自动识别视频语音并生成双语字幕。不处理正在进行的直播、Shorts、内嵌播放器或其他网站。
 
 ## 安装与使用
 
-上下文感知和 OpenAI 功能目前在源码版中提供。上方 0.5.1 下载包仅支持 DeepSeek，尚未包含动态摘要与术语表。
+**升级到 0.6.0** 时，将 `shuangmu-0.6.0.zip` 解压到原安装目录，覆盖旧文件，在 `chrome://extensions/` 中点击双幕的「重新加载」，再刷新 YouTube 页面。保留原安装目录和扩展即可沿用已有设置。新版默认开启上下文感知，可能增加 API 费用，可在双幕弹窗中关闭。
 
 1. 用 Chrome 120 或更新版本打开 `chrome://extensions/`，打开右上角的「开发者模式」。
 2. 将 [GitHub Releases 中的扩展 ZIP](https://github.com/caojiafeng76/srt-extension/releases/latest) 解压到固定位置，点「加载已解压的扩展程序」，选择直接包含 `manifest.json` 的文件夹。如果从源码构建，选择生成的 `dist` 目录。安装后请保留这个文件夹。
