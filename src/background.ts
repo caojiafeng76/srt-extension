@@ -1,3 +1,11 @@
+import {
+  authorization,
+  configure,
+  review,
+  cancelVision,
+  stopVision,
+  forgetVideo,
+} from './vision/access'
 import { youtube } from './youtube'
 import { contextMinutes, readHints } from './context'
 import { summarize, translate } from './translation'
@@ -22,6 +30,7 @@ function cancel(id: number) {
 }
 chrome.tabs.onRemoved.addListener((id) => {
   cancel(id)
+  forgetVideo(id)
   stopSummary(id)
 })
 async function broadcast(message: object) {
@@ -29,6 +38,7 @@ async function broadcast(message: object) {
     if (tab.id) void chrome.tabs.sendMessage(tab.id, message).catch(() => {})
 }
 function restart() {
+  cancelVision()
   for (const id of jobs.keys()) cancel(id)
   for (const id of summaries.keys()) stopSummary(id)
   void broadcast({ type: 'refresh' })
@@ -40,7 +50,21 @@ chrome.permissions.onRemoved.addListener(permissionChanged)
 chrome.permissions.onAdded.addListener(permissionChanged)
 
 chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'session') {
+    for (const name of Object.keys(changes))
+      if (name.startsWith('visionOnce:')) {
+        const tab = Number(name.split(':')[1])
+        stopVision(tab)
+        void chrome.tabs.sendMessage(tab, { type: 'visionChanged' }).catch(() => {})
+      }
+    return
+  }
   if (area !== 'local') return
+  if (Object.keys(changes).some((k) => k.startsWith('visionGrant:')) || changes.visionLimit) {
+    cancelVision()
+    void broadcast({ type: 'visionChanged' })
+  }
+  if (changes.openaiModel || changes.asr) cancelVision()
   if (changes.context || changes.contextMinutes) {
     if (changes.context) {
       for (const id of summaries.keys()) stopSummary(id)
@@ -114,14 +138,24 @@ function dispatch() {
     next()
   }
 }
-async function slot<T>(run: () => Promise<T>, low = false) {
-  await new Promise<void>((resolve) => {
+async function slot<T>(run: () => Promise<T>, low = false, signal?: AbortSignal) {
+  await new Promise<void>((resolve, reject) => {
+    signal?.throwIfAborted()
     const waiting = low ? idle : queue
-    waiting.push(() => {
+    // A cancelled image request must not keep its JPEGs alive in the queue.
+    const remove = () => {
+      const index = waiting.indexOf(start)
+      if (index !== -1) waiting.splice(index, 1)
+      reject(Error('stale'))
+    }
+    function start() {
+      signal?.removeEventListener('abort', remove)
       active++
       if (low) generating = true
       resolve()
-    })
+    }
+    signal?.addEventListener('abort', remove, { once: true })
+    waiting.push(start)
     dispatch()
   })
   try {
@@ -134,6 +168,7 @@ async function slot<T>(run: () => Promise<T>, low = false) {
 }
 async function handle(m: any, sender: chrome.runtime.MessageSender) {
   await restricted
+  if (m.type === 'configureVision') return configure(m, sender)
   const tabId = sender.tab?.id
   const u = new URL(sender.url || 'about:blank')
   if (
@@ -143,6 +178,10 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
     u.origin !== 'https://www.youtube.com'
   )
     throw Error('read')
+  if (m.type === 'stopVision') {
+    stopVision(tabId, m.token)
+    return {}
+  }
   if (m.type === 'stopSummary') {
     if (summaries.get(tabId)?.token === m.token) stopSummary(tabId)
     return {}
@@ -205,6 +244,15 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
     })
     return result[0]?.result || { error: 'read' }
   }
+  if (m.type === 'visionState') {
+    if (
+      m.model !== model ||
+      (provider === 'openai' && !(await chrome.permissions.contains(openAIPermission)))
+    )
+      throw Error('permission')
+    return authorization(tabId, m)
+  }
+  if (m.type === 'vision') return review(tabId, m, model, key, slot, () => source(''))
   if (m.type === 'contextNotified') {
     await local.set({ contextNotified: true })
     return {}
@@ -344,6 +392,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   void handle(message, sender).then(reply, (err) =>
     reply({
       error: [
+        'budget',
         'format',
         'auth',
         'funds',

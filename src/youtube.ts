@@ -47,7 +47,16 @@ export async function youtube(id: string, trackId: string) {
       !player.classList.contains('ad-interrupting')
     const title =
       typeof video.title === 'string' ? video.title.replace(/\s+/gu, ' ').trim().slice(0, 160) : ''
-    return { tracks, lang, canListen, title }
+    return {
+      tracks,
+      lang,
+      canListen,
+      title,
+      blocked:
+        response.playabilityStatus?.status !== 'OK' ||
+        player.classList.contains('ad-showing') ||
+        player.classList.contains('ad-interrupting'),
+    }
   }
   const index = tracks.findIndex((t) => t.id === trackId)
   const track = source[index]

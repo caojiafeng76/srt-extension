@@ -409,3 +409,23 @@ footer {
     transition: none;
   }
 }
+
+#vision {
+  border-block: 1px solid #dce3e2;
+  padding: 6px 0;
+  margin-bottom: 4px;
+  font-size: 12px;
+}
+#visionModel, #visionUsage, #visionState {
+  color: #516b70;
+  font-size: 11px;
+  font-weight: 400;
+}
+#visionState { margin: 2px 0 5px; }
+#visionAction, #visionUsage, #visionCancel { margin-left: auto; }
+#visionAction:disabled { color: #829195; cursor: default; }
+#visionLimit { flex: none; padding: 2px 4px; color: #175a5c; }
+#visionConsent { padding: 6px 9px 9px; margin-top: 6px; background: #e5f2f0; border-radius: 8px; }
+#visionConsent p { color: #264e53; }
+#visionConsent button { font-weight: 600; }
+#visionOnce { color: white; background: #175a5c; border-radius: 5px; padding: 4px 7px; }

@@ -1,5 +1,7 @@
 import { test, expect, afterEach, mock, spyOn } from 'bun:test'
 import { VideoContext } from '../src/context'
+import { Vision } from '../src/vision/player'
+import { Frames } from '../src/vision/frames'
 import { Speech } from '../src/speech'
 import { Ahead } from '../src/ahead'
 import { SubtitleWait } from '../src/wait'
@@ -384,3 +386,84 @@ test('预读断档后临时实时收音，恢复时从未识别的尾部接续',
   ahead.close()
   s.wait.dispose()
 })
+
+for (const path of ['live', 'ahead']) {
+  test('画面修正不重发音频，不改变原始历史或阅读时间 ' + path, async () => {
+    const s = setup()
+    const calls: string[] = []
+    const waiting = Promise.withResolvers<void>()
+    const hooks = {
+      ...s.hooks,
+      request: async (m: any) => {
+        if (m.type === 'ahead') return s.hooks.request(m)
+        calls.push(m.type)
+        if (m.type === 'recognize') return { text: 'Use pie torch.' }
+        if (path === 'live') await waiting.promise
+        return { groups: [{ zh: '普通译文' }] }
+      },
+    }
+    const reader =
+      path === 'live'
+        ? new Speech(s.media, hooks, 'en', s.wait)
+        : new Ahead(s.media, hooks, 'en', s.wait, () => {})
+    let images = 0
+    spyOn(Frames.prototype, 'pick').mockReturnValue({
+      end: { url: 'local', time: 0.9, serial: 1, scene: 1 },
+      before: undefined,
+    })
+    const vision = new Vision(
+      s.media,
+      'test',
+      async (m: any) => {
+        if (m.type === 'visionState') return { grant: 'g', scope: 'once', limit: 360 }
+        images++
+        expect(m.input.lines[0].original).toBe('Use pie torch.')
+        expect(m.input.speech).toBeTrue()
+        return {
+          data: {
+            scene: 'editor',
+            terms: ['PyTorch'],
+            revisions: [{ index: 0, original: 'Use PyTorch.', zh: '使用 PyTorch。' }],
+          },
+        }
+      },
+      () => true,
+    )
+    await vision.configure()
+    s.buffer()
+    reader.tick()
+    if (path === 'live') {
+      await s.frames(1)
+      await s.frames(0.7, false)
+    } else {
+      await settle()
+      reader.tick()
+      await settle()
+    }
+    const draw = () => {
+      const line = reader.tick()
+      const t = line.target!
+      return vision.tick('audio', {
+        ...t,
+        key: t,
+        original: 'original' in t ? t.original : t.text,
+      })!
+    }
+    expect(draw().zh).toBe(path === 'live' ? '' : '普通译文')
+    waiting.resolve()
+    await settle()
+    expect(draw().original).toBe('Use PyTorch.')
+    expect(draw().zh).toBe('使用 PyTorch。')
+    expect(reader.tick().original).toBe('Use pie torch.')
+    expect(images).toBe(1)
+    expect(calls).toEqual(['recognize', 'translate'])
+    if (path === 'live') {
+      s.advance(1100)
+      expect(reader.tick().zh).toBe('')
+      expect(s.video.paused).toBeFalse()
+    }
+    reader.close()
+    vision.close()
+    s.wait.dispose()
+  })
+}

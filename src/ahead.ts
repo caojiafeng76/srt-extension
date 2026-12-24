@@ -217,6 +217,7 @@ export class Ahead {
       this.wait.finish()
     }
     return {
+      target: line,
       original: line?.text || '',
       zh: line?.zh || '',
       busy: this.busy,

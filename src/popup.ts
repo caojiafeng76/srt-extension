@@ -1,3 +1,4 @@
+import { settings } from './vision/settings'
 import { contextMinutes } from './context'
 import { openAIPermission, service } from './providers'
 import { errors, isChinese, type Track } from './core'
@@ -22,6 +23,7 @@ const grant = el<HTMLButtonElement>('grant')
 let selected = service({})
 let tab: number | undefined
 let info: any
+let vision: ReturnType<typeof settings>
 function result(text: string, fail = false) {
   el('result').textContent = text
   el('result').className = fail ? 'err' : ''
@@ -111,8 +113,9 @@ function mask(set: boolean) {
 }
 async function refresh() {
   const data = await tell({ type: 'info' })
+  info = data ?? undefined
+  await vision()
   if (!data) return
-  info = data
   el('status').textContent = errors[data.status] || '正在准备字幕'
   el('status').parentElement!.className =
     'now ' +
@@ -203,6 +206,7 @@ async function switchProvider() {
   } catch {
     result('授权或切换失败', true)
   } finally {
+    await vision()
     await showService().finally(() => busy(false))
   }
 }
@@ -210,6 +214,7 @@ async function switchProvider() {
 async function init() {
   await local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
   tab = (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id
+  vision = settings(tab, () => info)
   const prefs = await local.get([
     'auto',
     'mode',
@@ -247,6 +252,7 @@ async function init() {
   model.onchange = async () => {
     try {
       await local.set({ openaiModel: model.value })
+      await vision()
       result('已保存')
     } catch {
       await showService()

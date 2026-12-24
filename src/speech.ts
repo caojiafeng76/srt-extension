@@ -1,6 +1,7 @@
 import { Segmenter, encodePCM, mono16, sampleRate } from './audio'
 import { applyNameEdits, rangeBatch, type Cue } from './core'
 import type { VideoContext } from './context'
+import type { Line } from './vision/review'
 import type { SubtitleWait } from './wait'
 
 // Chromium exposes decoded audio frames in the window's isolated script world.
@@ -32,7 +33,8 @@ export class Speech {
   private busy = false
   private closed = false
   private pending = ''
-  private shown?: { original: string; zh: string; until: number }
+  private shown?: Line & { until: number }
+  private reviewing?: Line & { until: number }
   private framesAt = 0
   private startedAt = 0
   private pausedAt = 0
@@ -138,6 +140,7 @@ export class Speech {
       if (
         this.wait.begin('speech:' + chunk.id, () => {
           this.waiting = undefined
+          this.reviewing = undefined
           this.generation++
           this.shown = undefined
           this.framesAt = performance.now()
@@ -197,6 +200,9 @@ export class Speech {
           this.history.length + 1,
           this.lang || 'auto',
         )
+        // Start the visual check as soon as the transcript exists. The usual
+        // translation owns the first display and its reading deadline.
+        const review = (this.reviewing = { original: text, zh: '', start, end, until: Infinity })
         const result = await this.hooks.request({
           type: 'translate',
           track: 'audio',
@@ -205,6 +211,7 @@ export class Speech {
           context: context?.hints(start, true),
         })
         if (!this.active()) return
+        this.reviewing = undefined
         if (this.stale(chunk)) continue
         if (result.error === 'stale' || epoch !== (context?.epoch ?? 0)) {
           this.pending = ''
@@ -224,7 +231,11 @@ export class Speech {
         const duration = reading
           ? Math.min(3000, Math.max(1000, zh.length * 160))
           : Math.max(2500, seconds * 1000)
-        this.shown = { original: cue.text, zh, until: performance.now() + duration }
+        this.shown = Object.assign(cue.text === text ? review : { start, end }, {
+          original: cue.text,
+          zh,
+          until: performance.now() + duration,
+        })
       }
     } catch {
       if (this.active()) this.hooks.error('network')
@@ -260,6 +271,7 @@ export class Speech {
     if (this.shown && (!v.paused || v.ended) && this.shown.until <= performance.now())
       this.shown = undefined
     return {
+      ...(this.shown || this.reviewing ? { target: this.shown ?? this.reviewing } : {}),
       original: this.shown?.original || this.pending,
       zh: this.shown?.zh || '',
       busy: this.busy,

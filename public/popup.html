@@ -167,6 +167,23 @@
           <input id="context" type="checkbox" aria-describedby="contextHint" checked />
         </div>
         <small id="contextHint">将标题和部分字幕或转写发给服务商，可能额外计费。</small>
+        <div id="vision">
+          <div class="bar"><b>AI 画面理解</b><span id="visionModel"></span><button id="visionAction" disabled>开启</button></div>
+          <small id="visionState" role="status"></small>
+          <div class="bar"><label for="visionLimit">用量</label>
+            <select id="visionLimit">
+              <option value="360">精细 · 360 张</option>
+              <option value="180">均衡 · 180 张</option>
+              <option value="60">节省 · 60 张</option>
+            </select>
+            <span id="visionUsage"></span>
+          </div>
+          <div id="visionConsent" hidden>
+            <p>双幕会把部分视频画面和相关字幕或语音转写发送给 <strong id="visionRecipient"></strong>，用于理解场景和校对字幕。画面可能包含私人信息，分析会额外计费。</p>
+            <p>记住授权后，其他视频和标签页也可向这家服务商发图。可随时关闭。</p>
+            <div class="bar"><button id="visionOnce">仅当前视频</button><button id="visionRemember">记住服务商授权</button><button id="visionCancel">取消</button></div>
+          </div>
+        </div>
         <div class="now">
           <i></i><b id="status">打开 YouTube 视频即可使用</b><button id="toggle" hidden>关闭</button>
         </div>

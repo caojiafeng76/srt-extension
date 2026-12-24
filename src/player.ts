@@ -19,6 +19,7 @@ import { display } from './display'
 import { defaultFonts, type Fonts } from './fonts'
 import { Speech, type Hooks } from './speech'
 import { Ahead } from './ahead'
+import { Vision, type Target } from './vision/player'
 import { SubtitleWait } from './wait'
 
 interface Pref {
@@ -100,6 +101,7 @@ class Playback {
   retries = 0
   disposed = false
   notice = false
+  vision: Vision
   private title = ''
   private resultEpoch = new WeakMap<Group, number>()
   private summaryToken = crypto.randomUUID()
@@ -153,6 +155,24 @@ class Playback {
     public player: HTMLElement,
     public video: HTMLVideoElement,
   ) {
+    this.vision = new Vision(
+      video,
+      id,
+      send,
+      () =>
+        this.valid &&
+        this.enabled &&
+        pref.keySet &&
+        !this.ad &&
+        !video.seeking &&
+        !video.ended &&
+        !video.mediaKeys &&
+        !video.srcObject &&
+        !document.hidden &&
+        video.isConnected &&
+        !!(this.speech || this.cues.length),
+    )
+    void this.vision.configure()
     this.configureContext()
     this.ui = display(player, () => this.toggle())
     this.ui.setFonts(pref.fonts)
@@ -184,6 +204,7 @@ class Playback {
     this.ui.message(errors[code] || '字幕暂不可用')
   }
   cancel() {
+    this.vision.reset()
     this.stopSummary()
     if (this.pending !== -1 || this.speech) void send({ type: 'stop', token: this.token })
     this.speech?.close()
@@ -195,6 +216,7 @@ class Playback {
     this.backoff = 0
   }
   seek = () => {
+    this.vision.reset()
     this.wait.reset()
     if (this.speech) this.reset()
     else if (this.pending >= 0) this.cancel()
@@ -224,6 +246,7 @@ class Playback {
   dispose() {
     this.wait.dispose()
     this.disposed = true
+    this.vision.close()
     this.cancel()
     this.video.removeEventListener('seeking', this.seek)
     this.video.removeEventListener('seeked', this.resume)
@@ -275,6 +298,7 @@ class Playback {
     ) {
       this.source = '语音识别（预读）'
       this.speech = new Ahead(this.video, hooks, lang, this.wait, (live) => {
+        this.vision.reset()
         this.source = live ? '语音识别（实时）' : '语音识别（预读）'
         this.ui.message(live ? errors.realtime : '已恢复音频预读')
       })
@@ -437,6 +461,17 @@ class Playback {
     if (ahead > 60) this.fill = false
     if (this.fill) void this.request(j)
   }
+  private caption(group: Group): Target {
+    return {
+      key: group,
+      start: this.cues[group.first].start,
+      end: this.cues[group.last].end,
+      zh: group.zh,
+      original: this.cues
+        .slice(group.first, group.last + 1)
+        .reduce((a, c) => joinText(a, c.text), ''),
+    }
+  }
   tick() {
     if (!this.valid) return
     const { player, video } = this
@@ -447,6 +482,7 @@ class Playback {
       !player.classList.contains('ytp-autohide'),
     )
     if (!this.enabled || !pref.keySet) return
+    if (ad || video.seeking || video.ended) this.vision.tick('')
     if (ad || video.seeking || (video.ended && !this.speech)) {
       if (ad || video.ended) this.wait.finish(false)
       if (this.speech) this.reset()
@@ -463,7 +499,22 @@ class Playback {
         this.ui.message('')
         this.notice = false
       }
-      this.ui.render(line.original, line.zh, pref.mode, !!line.original)
+      const target = line.target
+      const reviewed = this.vision.tick(
+        'audio',
+        target
+          ? {
+              key: target,
+              start: target.start,
+              end: target.end,
+              until: 'until' in target ? target.until : undefined,
+              original: 'original' in target ? target.original : line.original,
+              zh: line.zh,
+            }
+          : undefined,
+      )
+      const shown = line.zh && reviewed ? reviewed : line
+      this.ui.render(shown.original, shown.zh, pref.mode, !!line.original)
       return
     }
     if (!this.cues.length) {
@@ -480,17 +531,23 @@ class Playback {
     if (waiting && pref.sync) this.wait.begin()
     else this.wait.finish()
     if (!c || (c.start > time && (!group || this.cues[group.first].start > time))) {
+      this.vision.tick(this.selected)
       this.ui.render('', '', pref.mode, true)
       return
     }
     if (group) {
       if (this.notice) this.ui.message('')
       this.notice = false
-      const original = this.cues
-        .slice(group.first, group.last + 1)
-        .reduce((a, c) => joinText(a, c.text), '')
-      this.ui.render(original, group.zh, pref.mode, true)
+      const line = this.caption(group)
+      const shown =
+        this.vision.tick(this.selected, line, () => {
+          const next = this.results.get(group.last + 1)
+          if (!next || this.cues[next.first].start - line.end > 1.2) return []
+          return [this.caption(next)]
+        }) ?? line
+      this.ui.render(shown.original, shown.zh, pref.mode, true)
     } else {
+      this.vision.tick(this.selected)
       this.ui.render(c.text, '', pref.mode, true)
       if (
         pref.mode === 'only' &&
@@ -507,6 +564,7 @@ class Playback {
     return {
       id: this.id,
       status: this.label,
+      ...this.vision.info(),
       tracks: this.tracks,
       selected: this.selected,
       source: this.source,
@@ -544,6 +602,7 @@ async function refresh() {
   pref = next
   loaded = true
   if (current) {
+    void current.vision.configure()
     current.configureContext()
     current.invalidateContext()
     if (changedAuto) current.enabled = next.auto
@@ -553,7 +612,23 @@ async function refresh() {
   cycle()
 }
 chrome.runtime.onMessage.addListener((m, _s, reply) => {
-  if (m.type === 'refresh') void refresh()
+  if (m.type === 'visionCheck') {
+    reply(
+      current && current.valid
+        ? {
+            id: current.id,
+            instance: current.vision.instance,
+            ok: !m.token || current.vision.canSend(m.token),
+          }
+        : null,
+    )
+    return
+  }
+  if (m.type === 'visionChanged') void current?.vision.configure()
+  if (m.type === 'refresh') {
+    current?.vision.close()
+    void refresh()
+  }
   // Retain completed subtitles. New requests must not use the previous model's context.
   if (m.type === 'contextSetting') {
     pref.context = m.enabled
@@ -562,6 +637,7 @@ chrome.runtime.onMessage.addListener((m, _s, reply) => {
   }
   if (m.type === 'modelChanged' && pref.provider === 'openai') {
     pref.model = m.model
+    void current?.vision.configure()
     current?.invalidateContext()
     if (current?.status === 'model') current.reset()
   }
