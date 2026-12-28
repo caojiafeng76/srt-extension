@@ -75,6 +75,10 @@ let pref: Pref = {
 const bili = location.origin === biliOrigin
 const startup = new StartupPosition()
 function bufferSetting(enabled = pref.auto) {
+  if (bili) window.dispatchEvent(new CustomEvent('sm-bili-captions', { detail: enabled }))
+  audioSetting(enabled)
+}
+function audioSetting(enabled: boolean) {
   window.dispatchEvent(
     new CustomEvent('sm-ahead-setting', {
       detail: enabled && pref.keySet && pref.asr && pref.sync,
@@ -207,6 +211,7 @@ class Playback {
     if (
       meta.error ||
       meta.audioSource !== this.audioTrack ||
+      (this.audio && meta.hasEnglish) ||
       (!this.cues.length && this.mediaSrc !== this.video.currentSrc)
     ) {
       this.selected = ''
@@ -638,10 +643,37 @@ class Playback {
     const token = this.token
     try {
       let meta: any
+      // Seeking or changing display mode still queries fresh metadata, but
+      // need not wait for the same player's menu to initialize a second time.
+      let confirmedAudio = this.probeTrack
+      let waitedForMenu = false
       const started = performance.now()
       for (let i = 0; ; i++) {
         meta = await send({ type: 'source', id: this.id })
         if (!this.valid || this.token !== token) return
+        // A part change may deliver a successful but incomplete list before
+        // the native CC menu is populated. Confirm absence on the same CID.
+        if (
+          bili &&
+          ((meta.pendingMenu && !waitedForMenu) ||
+            (meta.canListen && confirmedAudio !== meta.audioSource))
+        ) {
+          if (performance.now() - started >= 10000) return this.tell('read')
+          confirmedAudio = meta.audioSource
+          waitedForMenu = true
+          for (let j = 0; j < 24; j++) {
+            await sleep(100)
+            if (!this.valid || this.token !== token) return
+            const items = this.player.querySelectorAll<HTMLElement>(
+              '.bpx-player-ctrl-subtitle-major [data-lan]',
+            )
+            if (Array.from(items).some((item) => /^(ai-)?en(-|$)/i.test(item.dataset.lan || '')))
+              break
+            if (j >= 6 && items.length) break
+            if (j >= 14 && !meta.pendingMenu) break
+          }
+          continue
+        }
         if (
           meta.error !== 'loading' &&
           meta.error !== 'read' &&
@@ -675,13 +707,15 @@ class Playback {
           this.probeTrack = this.audioTrack
           this.probe = new LanguageProbe()
         }
-        if (!meta.lang && !meta.canListen) {
+        const english = choose(this.tracks, 'en')
+        if (!isChinese(meta.lang) && this.tracks.some((t) => t.id === english)) auto = english
+        else if (!meta.lang && !meta.canListen) {
           const foreign = this.tracks.filter((t) => !isChinese(t.lang))
           if (foreign.length && new Set(foreign.map((t) => t.lang.split('-')[0])).size === 1)
             auto = choose(this.tracks, foreign[0].lang)
         }
         if (meta.canListen && auto === 'noSource' && pref.asr) auto = 'none'
-        if (isChinese(this.probe.lang)) return this.tell('chinese')
+        if (meta.canListen && isChinese(this.probe.lang)) return this.tell('chinese')
         this.lang = meta.lang
       }
       if (auto === 'chinese') return this.tell(auto)
@@ -719,61 +753,69 @@ class Playback {
       }
       const target = this.tracks.find((t) => t.id === (this.selected || auto))
       if (!target) return this.tell(this.selected ? 'read' : auto)
-      this.selected = target.id
-      if (isChinese(target.lang)) return this.tell('chinese')
-      if (bili) this.wait.progress('captions')
-      const source = JSON.stringify([
-        'captions',
-        target.id,
-        target.lang,
-        target.auto,
-        ...(bili ? [this.audioTrack] : []),
-      ])
-      const lines = await this.cached(source)
-      if (!this.valid || this.token !== token) return
-      if (!this.avoid && !lines.length && !pref.keySet) {
-        this.status = pref.permitted ? 'missing' : 'permission'
-        return
-      }
-      // Preserve the cold-start hold while YouTube fetches the original track.
-      if (!this.avoid && pref.sync && !lines.length) this.wait.begin()
-      const readTrack = () => send({ type: 'source', id: this.id, track: target.id })
-      let data = await readTrack()
-      if (!this.valid || this.token !== token) return
-      // Only retry the subtitle file, never a paid request or a login restriction.
-      if (bili && (data.error === 'read' || data.error === 'loading')) {
-        await sleep(600)
-        if (!this.valid || this.token !== token) return
-        data = await readTrack()
-        if (!this.valid || this.token !== token) return
-      }
-      if (data.error) return this.tell(data.error === 'loading' ? 'read' : data.error)
-      if (bili && data.audioSource !== this.audioTrack) return this.reset()
-      const cues = data.events ? parseJson3(data.events) : clean(data.cues || [])
-      if (!cues.length) return this.tell('read')
-      this.restoreSource(source, lines)
-      this.context.select(target.id, this.title)
-      this.cues = cues
-      this.proof.tutorial.observe(
-        this.title,
-        cues
-          .slice(0, 30)
-          .map((c) => c.text)
-          .join(' '),
-      )
-      this.source = data.source
-      const restored = restore(cues, target.lang, lines)
-      this.results = restored.results
-      this.owner = restored.owner
-      this.batches = restored.batches
-      const current = locate(cues, this.video.currentTime)
-      if (bili) this.wait.bindStartup('caption:' + this.owner[current])
-      this.status = this.results.has(current) ? 'ready' : 'waiting'
+      const alternate =
+        bili && !this.selected && /^en(-|$)/.test(target.lang)
+          ? this.tracks.find((t) => t.id !== target.id && /^en(-|$)/.test(t.lang))
+          : undefined
+      await this.loadCaptions(target, token, alternate)
     } catch {
       if (this.valid && token === this.token) this.tell('read')
     } finally {
       if (this.token === token) this.loading = false
     }
+  }
+  private async loadCaptions(target: Track, token: string, alternate?: Track): Promise<void> {
+    this.selected = target.id
+    if (isChinese(target.lang)) return this.tell('chinese')
+    if (bili) this.wait.progress('captions')
+    const source = JSON.stringify([
+      'captions',
+      target.id,
+      target.lang,
+      target.auto,
+      ...(bili ? [this.audioTrack] : []),
+    ])
+    const lines = await this.cached(source)
+    if (!this.valid || this.token !== token) return
+    if (!this.avoid && !lines.length && !pref.keySet) {
+      this.status = pref.permitted ? 'missing' : 'permission'
+      return
+    }
+    // Preserve the cold-start hold while YouTube fetches the original track.
+    if (!this.avoid && pref.sync && !lines.length) this.wait.begin()
+    const readTrack = () => send({ type: 'source', id: this.id, track: target.id })
+    let data = await readTrack()
+    if (!this.valid || this.token !== token) return
+    // Only retry the subtitle file, never a paid request or a login restriction.
+    if (bili && (data.error === 'read' || data.error === 'loading')) {
+      await sleep(600)
+      if (!this.valid || this.token !== token) return
+      data = await readTrack()
+      if (!this.valid || this.token !== token) return
+    }
+    if (alternate && data.error === 'read') return this.loadCaptions(alternate, token)
+    if (data.error) return this.tell(data.error === 'loading' ? 'read' : data.error)
+    if (bili && data.audioSource !== this.audioTrack) return this.reset()
+    const cues = data.events ? parseJson3(data.events) : clean(data.cues || [])
+    if (!cues.length) return this.tell('read')
+    this.restoreSource(source, lines)
+    this.context.select(target.id, this.title)
+    this.cues = cues
+    this.proof.tutorial.observe(
+      this.title,
+      cues
+        .slice(0, 30)
+        .map((c) => c.text)
+        .join(' '),
+    )
+    this.source = data.source
+    const restored = restore(cues, target.lang, lines)
+    this.results = restored.results
+    this.owner = restored.owner
+    this.batches = restored.batches
+    const current = locate(cues, this.video.currentTime)
+    if (bili) this.wait.bindStartup('caption:' + this.owner[current])
+    this.status = this.results.has(current) ? 'ready' : 'waiting'
   }
   async request(index: number) {
     const started = Date.now()
@@ -1187,7 +1229,7 @@ async function refresh() {
   const next = await send({ type: 'prefs', startup: bili && !loaded })
   if (next.error || id !== refreshId) return
   const changedAuto = next.auto !== pref.auto
-  bufferSetting(false)
+  audioSetting(false)
   pref = next
   loaded = true
   if (current) {

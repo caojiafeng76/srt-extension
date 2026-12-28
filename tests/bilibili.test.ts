@@ -83,6 +83,7 @@ test('优先使用当前分 P，区分登录限制、已有字幕和空轨，校
       },
     }
     globals.document = {
+      querySelectorAll: () => [],
       querySelector: (s: string) => (s.includes('ad-wrap') ? null : { duration: 22 }),
     }
     globals.fetch = async (url: any) => {
@@ -107,9 +108,36 @@ test('优先使用当前分 P，区分登录限制、已有字幕和空轨，校
     expect((await load('2')).error).toBe('read')
     sub.subtitle_url = '//subtitle.bilibili.com/track'
     expect((await load('2')).cues).toEqual([{ text: '字幕', start: 1, end: 2 }])
-    cid = 33
+    const before = calls
+    globals.document.querySelectorAll = () => [
+      { dataset: { lan: 'en-US' }, textContent: 'English(US)' },
+      { dataset: { lan: 'ai-en' }, textContent: 'English' },
+    ]
+    data.subtitle.subtitles = []
+    const cc = await load()
+    expect(cc.canListen).toBe(false)
+    expect(cc.tracks.map((t: any) => [t.id, t.lang, t.auto])).toEqual([
+      ['cc:en-us', 'en-us', false],
+      ['cc:ai-en', 'en', true],
+    ])
+    expect(await bilibili(id, '', true)).toMatchObject({ hasEnglish: true })
+    expect((await load('cc:en-us')).error).toBe('read')
+    data.subtitle.subtitles = [{ id_str: '123', lan: 'en-US', subtitle_url: '' }]
+    globals.window.__shuangmuBiliCaptions = async (video: string, part: number, lan: string) => {
+      expect([video, part, lan]).toEqual([id, 22, 'en-us'])
+      return [{ content: 'Native.', from: 2, to: 3 }]
+    }
+    expect((await load()).tracks.map((t: any) => t.id)).toEqual(['123', 'cc:ai-en'])
+    expect((await load('123')).cues).toEqual([{ text: 'Native.', start: 2, end: 3 }])
+    globals.window.__shuangmuBiliCaptions = async () => {
+      cid = 33
+      return [{ content: 'Previous part.', from: 2, to: 3 }]
+    }
+    expect((await load('123')).error).toBe('loading')
+    expect(before).toBe(8)
+    expect(calls).toBe(before + 5)
     expect((await load()).error).toBe('loading')
-    expect(calls).toBe(8)
+    expect(calls).toBe(before + 5)
   } finally {
     Object.assign(globals, old)
   }

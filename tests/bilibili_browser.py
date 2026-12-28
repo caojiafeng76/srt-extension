@@ -29,12 +29,27 @@ const fetchNow=window.fetch.bind(window)
 window.fetch=async (url,options)=>{
   if(String(url).startsWith('https://api.bilibili.com/x/player/v2?')){
     const cid=Number(new URL(url).searchParams.get('cid'))
-    if(cid>=110)await new Promise(resolve=>outstanding[cid]=resolve)
+    if(cid>=110 && (cid<240 || !outstanding[cid]))await new Promise(resolve=>outstanding[cid]=resolve)
   }
   return fetchNow(url,options)
 }
 window.player={getManifest:()=>{const p=Number(new URL(location.href).searchParams.get('p')||1)
  return {bvid:'BV1qW4y1a7fU',cid:p*10,p}}}
+function nativeMenu(active=false){
+ const el=document.createElement('div')
+ el.className='bpx-player-ctrl-subtitle'
+ el.innerHTML='<div class="bpx-player-ctrl-subtitle-major"><div class="bpx-player-ctrl-subtitle-language-item" data-lan="en-US">English(US)</div></div><div class="bpx-player-ctrl-subtitle-close-switch">关闭</div>'
+ document.querySelector('#bilibili-player').append(el)
+ const item=el.querySelector('[data-lan]')
+ el.querySelector('.bpx-player-ctrl-subtitle-close-switch').onclick=()=>item.classList.remove('bpx-state-active')
+ item.onclick=()=>{
+   item.classList.add('bpx-state-active')
+   const xhr=new XMLHttpRequest()
+   xhr.open('GET','https://aisubtitle.hdslb.com/bfs/subtitle/'+window.player.getManifest().cid+'.json')
+   xhr.send()
+ }
+ if(active)item.click()
+}
 fetch(location.search==='?p=10'?'/continuous':'/tone').then(r=>r.blob()).then(b=>{v.src=URL.createObjectURL(b);if(location.search!=='?p=17') v.play()})
 </script>"""
 
@@ -82,9 +97,28 @@ def route(r):
             tracks[0]["subtitle_url"] = "//subtitle.bilibili.com/tutorial"
         if cid == 200:
             tracks[0]["subtitle_url"] = "//subtitle.bilibili.com/sentences"
+        if cid in (270,290):
+            tracks = [{"id_str":"3","lan":"ai-en","lan_doc":"English","type":1},
+                      {"id_str":"2","lan":"en-US","lan_doc":"English(US)","subtitle_url":""}]
+        if cid == 240:
+            tracks = []
+        if cid == 250:
+            tracks = [{"id_str":"4","lan":"en-US","lan_doc":"English(US)","subtitle_url":""},
+                      {"id_str":"5","lan":"ai-en","lan_doc":"English","type":1,
+                       "subtitle_url":"//subtitle.bilibili.com/start"}]
+        if cid == 260 and metadata.count(cid)==1:
+            tracks = []
+        if cid == 280 and metadata.count(cid)<=2:
+            tracks = []
         info = dict(cid=cid, asr_language={10:"en",20:"ja",30:"zh",150:"zh"}.get(cid,""),
                     need_login_subtitle=cid==50, subtitle={"subtitles":tracks})
         return r.fulfill(json={"code":0,"data":info},headers=headers)
+    if url.startswith("https://aisubtitle.hdslb.com/bfs/subtitle/"):
+        if url.endswith("secondary.json"):
+            return r.fulfill(json={"body":[{"from":0,"to":45,"content":"中文字幕"}]},
+                             headers={"Access-Control-Allow-Origin":"*"})
+        return r.fulfill(json={"body":[{"from":0,"to":45,"content":"Native English "+url.split("/")[-1]}]},
+                         headers={"Access-Control-Allow-Origin":"*"})
     if url == "https://subtitle.bilibili.com/tutorial":
         return r.fulfill(json={"body":[{"from":0,"to":2,"content":"Python programming tutorial."},
                                        {"from":2,"to":9,"content":"Don't set retries to 0."}]},
@@ -482,6 +516,40 @@ with sync_playwright() as pw, tempfile.TemporaryDirectory(ignore_cleanup_errors=
     assert page.locator(".sm-layer .orig").inner_text()=="Save the file."
     assert counts()==[paid[0],paid[1]+1]
     print("Bilibili single sentence display OK")
+    # CC can arrive independently of /x/player/v2. Do not send audio even
+    # when metadata has no URL, or is initially empty on a part change.
+    before_asr = counts()[0]
+    for part in (27,24,25,26,28,29):
+        page.goto(video+"?p="+str(part))
+        until(lambda:page.evaluate("cid=>!!outstanding[cid]",part*10))
+        if part==29:
+            message("toggle",value=False)
+        if part in (27,29):
+            page.evaluate("nativeMenu(true)")
+            page.wait_for_function("performance.getEntriesByType('resource').some(e=>e.name.includes('/bfs/subtitle/'))")
+        if part==27:
+            page.evaluate("""()=>{const xhr=new XMLHttpRequest()
+              xhr.open('GET','https://aisubtitle.hdslb.com/bfs/subtitle/secondary.json')
+              xhr.send()}""")
+            page.wait_for_function("performance.getEntriesByType('resource').some(e=>e.name.endsWith('secondary.json'))")
+        release_list(part*10)
+        if part==29:
+            message("toggle",value=True)
+        if part==24:
+            page.evaluate("setTimeout(()=>nativeMenu(),350)")
+        until(lambda:message()["status"]=="ready",15000)
+        assert counts()[0]==before_asr,counts()
+        if part in (27,24,29):
+            assert message()["source"]=="English(US)",message()
+            assert str(part*10) in page.locator(".sm-layer .orig").inner_text()
+            assert page.locator('[data-lan].bpx-state-active').count()==int(part!=24)
+        if part==25:
+            assert message()["selected"]=="5",message()
+        if part==26:
+            assert metadata.count(260)==2
+        if part==28:
+            assert metadata.count(280)>=3
+    print("Bilibili native CC, delayed menu, automatic English fallback and ASR guard OK")
     page.evaluate("history.pushState({},'', '/bangumi/play/ep123')")
     until(lambda:page.locator(".sm-layer").count()==0)
     page.evaluate("history.pushState({},'', '/video/BV1qW4y1a7fU/')")

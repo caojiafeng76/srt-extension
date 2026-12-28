@@ -111,7 +111,13 @@ export async function bilibili(
   try {
     const state = snapshot()
     if (!state) return { error: 'loading' }
-    if (inspectOnly) return { ...state, error: undefined }
+    const menu = () =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>(
+          '#bilibili-player .bpx-player-ctrl-subtitle-major .bpx-player-ctrl-subtitle-language-item[data-lan]',
+        ),
+      ).filter((e) => /^(ai-)?en(-|$)/i.test(e.dataset.lan || ''))
+    if (inspectOnly) return { ...state, hasEnglish: !!menu().length, error: undefined }
     const current = () => snapshot()?.audioSource === state.audioSource
     async function download(path: string, source: string) {
       const link = new URL(path, location.href)
@@ -133,7 +139,9 @@ export async function bilibili(
         signal: AbortSignal.timeout(8000),
       })
       if (!file.ok) return { error: 'read' }
-      const { body } = await file.json()
+      return parse((await file.json()).body, source)
+    }
+    function parse(body: unknown, source: string) {
       if (!current()) return { error: 'loading' }
       if (!Array.isArray(body)) return { error: 'read' }
       const cues = body
@@ -172,9 +180,17 @@ export async function bilibili(
       (data.bvid && video.startsWith('BV') && video !== data.bvid)
     )
       return { error: 'read' }
-    const raw = data.subtitle?.subtitles
-    if (data.need_login_subtitle && !raw?.length) return { error: 'biliLogin' }
-    if (!Array.isArray(raw)) return { error: 'read' }
+    const list = data.subtitle?.subtitles
+    if (!Array.isArray(list)) return { error: data.need_login_subtitle ? 'biliLogin' : 'read' }
+    const raw = [...list]
+    // New players may publish the actual tracks only in the native CC menu.
+    // Retain API IDs where available so existing caches remain usable.
+    for (const item of menu()) {
+      const lan = item.dataset.lan!.toLowerCase()
+      if (!raw.some((t) => String(t.lan).toLowerCase() === lan))
+        raw.push({ lan, id_str: 'cc:' + lan, lan_doc: item.textContent?.trim() || lan })
+    }
+    if (data.need_login_subtitle && !raw.length) return { error: 'biliLogin', pendingMenu: true }
     const norm = (l: string) => {
       const lang = String(l || '')
         .toLowerCase()
@@ -200,8 +216,16 @@ export async function bilibili(
     if (!trackId) return { ...meta, paths: raw.map((t) => String(t.subtitle_url || '')) }
     const index = tracks.findIndex((t) => t.id === trackId)
     const path = raw[index]?.subtitle_url
-    if (!path) return { error: data.need_login_subtitle ? 'biliLogin' : 'read' }
-    return await download(path, tracks[index].name)
+    if (path) {
+      const result = await download(path, tracks[index].name).catch(() => ({ error: 'read' }))
+      if (!('error' in result) || result.error !== 'read' || !current()) return result
+    }
+    const lan = String(raw[index]?.lan || '').toLowerCase()
+    if (/^(ai-)?en(-|$)/.test(lan)) {
+      const body = await page.__shuangmuBiliCaptions?.(id, state.cid, lan)
+      if (body) return parse(body, tracks[index].name)
+    }
+    return { error: data.need_login_subtitle ? 'biliLogin' : 'read' }
   } catch {
     return { error: 'read' }
   }

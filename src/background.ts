@@ -45,6 +45,7 @@ function cancel(id: number) {
 // Keep the last verified track list briefly. Always re-read the active
 // player identity before sending audio, even on a metadata cache hit.
 type SourceInfo = {
+  hasEnglish?: boolean
   error?: string
   tracks?: Track[]
   paths?: string[]
@@ -53,7 +54,10 @@ type SourceInfo = {
   audioSource?: string
   lang?: string
 }
-const biliMetadata = new Map<number, { id: string; until: number; info: SourceInfo }>()
+const biliMetadata = new Map<
+  number,
+  { id: string; until: number; info: SourceInfo; audioChecked: boolean }
+>()
 const biliTabs = new Set<number>()
 const updateBili = manageBili((id) => {
   biliMetadata.delete(id)
@@ -315,10 +319,15 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
           return readBili(track, false, { audioSource, path, source })
         }
       }
-      if (m.type !== 'source' && fresh) {
+      // The first audio upload must not rely on a negative result cached at
+      // startup. Subsequent chunks still check the live menu and CID.
+      const firstAudio =
+        m.type === 'recognize' && fresh && cached.info.canListen && !cached.audioChecked
+      if (m.type !== 'source' && fresh && !firstAudio) {
         const now = await readBili('', true)
         if (
           now.error ||
+          (cached.info.canListen && now.hasEnglish) ||
           now.audioSource !== cached.info.audioSource ||
           (now.lang && isChinese(now.lang))
         )
@@ -327,7 +336,12 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
       }
       const info = await readBili(track, false)
       if (!track && !info.error)
-        biliMetadata.set(tab.id!, { id: m.id, until: Date.now() + 30000, info })
+        biliMetadata.set(tab.id!, {
+          id: m.id,
+          until: Date.now() + 30000,
+          info,
+          audioChecked: m.type === 'recognize',
+        })
       return info
     }
     const result = await chrome.scripting.executeScript({

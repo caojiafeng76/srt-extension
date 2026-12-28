@@ -1,4 +1,5 @@
 import { playbackId } from './sites'
+import { observeBiliCaptions } from './biliCaptions'
 import { maxBufferSeconds } from './audio'
 
 // MAIN world. Observe only clear audio already appended by the active player.
@@ -162,4 +163,5 @@ function install() {
     return { start: item.start, end: item.end, buffer: btoa(raw) }
   }
 }
+observeBiliCaptions()
 install()
