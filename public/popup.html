@@ -222,10 +222,15 @@
         </div>
         <p>密钥在本机未加密保存。启用后，字幕与上下文发往 <span id="destination">DeepSeek</span>，按用量计费。无字幕时默认分段上传视频音频，另按时长计费，可在上方关闭。</p>
       </form>
+      <div class="cache bar">
+        <span>字幕缓存 · 本地保留 7 天</span>
+        <button id="clearVideo" disabled>清除当前视频</button>
+        <button id="clear">清除全部缓存</button>
+      </div>
       <footer>
         <a id="getKey" href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener noreferrer"
           >获取密钥 ↗</a
-        ><a href="https://github.com/caojiafeng76/srt-extension/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私政策</a><span role="status" id="result"></span><button id="clear">清除译文缓存</button>
+        ><a href="https://github.com/caojiafeng76/srt-extension/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私政策</a><span role="status" id="result"></span>
       </footer>
     </main>
     <script src="popup.js"></script>

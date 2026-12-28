@@ -5,7 +5,6 @@ import {
   errors,
   isChinese,
   joinText,
-  makeBatch,
   locate,
   deferTail,
   type Track,
@@ -14,6 +13,7 @@ import {
   type Group,
   type Batch,
 } from './core'
+import { AudioTimeline, restore, lifetime, type CachedLine, type StoredLine } from './cache'
 import { VideoContext } from './context'
 import { display } from './display'
 import { defaultFonts, type Fonts } from './fonts'
@@ -102,7 +102,44 @@ class Playback {
   disposed = false
   notice = false
   vision: Vision
+  private cacheSource = ''
+  private expires = Infinity
+  private audio?: AudioTimeline
+  private blocked = ''
+  private cacheFailed = false
+  private audioTrack = ''
+  private nextAudioCheck = Infinity
+  private async checkAudioTrack() {
+    const token = this.token
+    this.nextAudioCheck = Infinity
+    const meta = await send({ type: 'source', id: this.id })
+    if (!this.valid || token !== this.token) return
+    if (!meta.error && (meta.tracks?.length || this.audioTrack !== meta.audioSource)) {
+      this.reset()
+      return
+    }
+    this.nextAudioCheck = performance.now() + 1000
+  }
   private title = ''
+  private async cached(source: string) {
+    if (!source) return []
+    const data = await send({ type: 'cacheRead', id: this.id, source })
+    if (data.error) this.cacheFailed = true
+    return (data.lines ?? []) as StoredLine[]
+  }
+  private remember(lines: CachedLine[], started: number) {
+    if (!this.cacheSource || !lines.length) return
+    this.expires = Math.min(this.expires, Date.now() + lifetime)
+    void send({ type: 'cacheWrite', id: this.id, source: this.cacheSource, lines, started }).then(
+      (reply) => {
+        if (reply.error) this.cacheFailed = true
+      },
+    )
+  }
+  private restoreSource(source: string, lines: StoredLine[]) {
+    this.cacheSource = source
+    for (const line of lines) this.expires = Math.min(this.expires, line.expires)
+  }
   private resultEpoch = new WeakMap<Group, number>()
   private summaryToken = crypto.randomUUID()
   private context = new VideoContext(async (input) => {
@@ -140,6 +177,7 @@ class Playback {
   invalidateContext() {
     this.stopSummary()
     this.context.reset()
+    this.resultEpoch = new WeakMap()
   }
 
   private notifyContext() {
@@ -185,11 +223,15 @@ class Playback {
     video.addEventListener('seeking', this.seek)
     video.addEventListener('seeked', this.resume)
   }
+  get audioActive() {
+    return !!this.audio
+  }
   get valid() {
     return !this.disposed && this.id === watchId()
   }
   get label() {
     if (this.wait.holding && this.status !== 'speaking') return 'syncing'
+    if (this.enabled && (this.status === 'ready' || this.status === 'speaking')) return this.status
     return this.enabled
       ? !pref.permitted
         ? 'permission'
@@ -218,9 +260,10 @@ class Playback {
   seek = () => {
     this.vision.reset()
     this.wait.reset()
-    if (this.speech) this.reset()
+    if (this.audio) this.reset()
     else if (this.pending >= 0) this.cancel()
     else this.stopSummary()
+    this.resultEpoch = new WeakMap()
     this.ui.render('', '', pref.mode, this.cues.length > 0 && this.enabled)
     this.fill = true
   }
@@ -237,6 +280,13 @@ class Playback {
     this.batches = []
     this.owner = []
     this.results.clear()
+    this.audio = undefined
+    this.blocked = ''
+    this.cacheFailed = false
+    this.audioTrack = ''
+    this.nextAudioCheck = Infinity
+    this.expires = Infinity
+    this.cacheSource = ''
     this.failed.clear()
     this.source = ''
     this.notice = false
@@ -257,7 +307,6 @@ class Playback {
     bufferSetting(this.enabled)
     this.reset()
     if (!this.enabled) this.tell('off')
-    else if (!pref.keySet) this.tell(pref.permitted ? 'missing' : 'permission')
     else this.started = true
     this.tick()
   }
@@ -272,6 +321,10 @@ class Playback {
     const token = this.token
     const hooks: Hooks = {
       context: this.context,
+      cached: this.audio,
+      save: (line, started) => {
+        if (this.valid && token === this.token) this.remember([line], started)
+      },
       valid: () =>
         this.valid &&
         this.token === token &&
@@ -282,12 +335,15 @@ class Playback {
       request: (payload) => {
         if ('type' in payload && (payload.type === 'recognize' || payload.type === 'translate'))
           this.notifyContext()
-        return send({ ...payload, id: this.id, token })
+        return send({ ...payload, id: this.id, token, audioTrack: this.audioTrack })
       },
       error: (code) => {
         if (this.token !== token) return
-        this.reset()
-        if (code !== 'recheck') this.tell(code)
+        if (code === 'recheck') return this.reset()
+        this.blocked = code
+        this.speech?.close()
+        this.speech = undefined
+        this.tell(code)
       },
     }
     if (
@@ -306,8 +362,10 @@ class Playback {
       this.source = '语音识别（实时）'
       this.speech = new Speech(this.video, hooks, lang, pref.sync ? this.wait : undefined)
     }
-    this.tell('listening')
-    this.notice = true
+    if (!this.audio?.covered(this.video.currentTime)) {
+      this.tell('listening')
+      this.notice = true
+    }
   }
   async load() {
     this.loading = true
@@ -334,29 +392,52 @@ class Playback {
       if (auto === 'chinese') return this.tell(auto)
       if (auto === 'none' && pref.asr) {
         if (!meta.canListen) return this.tell('read')
-        return this.startSpeech(meta.lang)
+        this.audioTrack = meta.audioSource
+        if (meta.multipleAudio || meta.audioSource !== 'default')
+          this.nextAudioCheck = performance.now() + 1000
+        const source = meta.audioSource
+          ? JSON.stringify([
+              'audio',
+              meta.audioSource,
+              meta.lang,
+              meta.lengthSeconds || Math.round(this.video.duration) || 0,
+            ])
+          : ''
+        const lines = await this.cached(source)
+        if (!this.valid || this.token !== token) return
+        this.restoreSource(source, lines)
+        this.audio = new AudioTimeline(lines)
+        this.source = '语音识别'
+        if (pref.keySet) this.startSpeech(meta.lang)
+        return
       }
       const target = this.tracks.find((t) => t.id === (this.selected || auto))
       if (!target) return this.tell(this.selected ? 'read' : auto)
       this.selected = target.id
       if (isChinese(target.lang)) return this.tell('chinese')
-      if (pref.sync) this.wait.begin()
+      const source = JSON.stringify(['captions', target.id, target.lang, target.auto])
+      const lines = await this.cached(source)
+      if (!this.valid || this.token !== token) return
+      if (!lines.length && !pref.keySet) {
+        this.status = pref.permitted ? 'missing' : 'permission'
+        return
+      }
+      // Preserve the cold-start hold while YouTube fetches the original track.
+      if (pref.sync && !lines.length) this.wait.begin()
       const data = await send({ type: 'source', id: this.id, track: target.id })
       if (!this.valid || this.token !== token) return
       if (data.error) return this.tell(data.error)
       const cues = data.events ? parseJson3(data.events) : clean(data.cues || [])
       if (!cues.length) return this.tell('read')
+      this.restoreSource(source, lines)
       this.context.select(target.id, this.title)
       this.cues = cues
       this.source = data.source
-      let i = 0
-      while (i < cues.length) {
-        const batch = makeBatch(cues, i, target.lang, i === 0 ? 10 : 22)
-        const index = this.batches.push(batch) - 1
-        for (const row of batch.rows) this.owner[row.id] = index
-        i += batch.rows.length
-      }
-      this.status = 'waiting'
+      const restored = restore(cues, target.lang, lines)
+      this.results = restored.results
+      this.owner = restored.owner
+      this.batches = restored.batches
+      this.status = this.results.has(locate(cues, this.video.currentTime)) ? 'ready' : 'waiting'
     } catch {
       if (this.valid && token === this.token) this.tell('read')
     } finally {
@@ -364,6 +445,7 @@ class Playback {
     }
   }
   async request(index: number) {
+    const started = Date.now()
     const batch = this.batches[index]
     const token = this.token
     this.pending = index
@@ -390,7 +472,8 @@ class Playback {
       if (
         ['auth', 'funds', 'missing', 'model', 'permission', 'region', 'request'].includes(error)
       ) {
-        this.reset()
+        this.blocked = error
+        this.backoff = Infinity
         this.tell(error)
         return
       }
@@ -421,6 +504,13 @@ class Playback {
       this.resultEpoch.set(g, epoch)
       for (let k = g.first; k <= g.last; k++) this.results.set(k, g)
     }
+    this.remember(
+      groups.map((g) => {
+        const { start, end, original, zh } = this.caption(g)
+        return { start, end, text: original, zh, cues: this.cues.slice(g.first, g.last + 1) }
+      }),
+      started,
+    )
     const last = groups.at(-1)?.last
     if (
       last !== undefined &&
@@ -481,18 +571,33 @@ class Playback {
       errors[this.label] || '',
       !player.classList.contains('ytp-autohide'),
     )
-    if (!this.enabled || !pref.keySet) return
+    if (!this.enabled) return
+    if (Date.now() >= this.expires) this.reset()
     if (ad || video.seeking || video.ended) this.vision.tick('')
     if (ad || video.seeking || (video.ended && !this.speech)) {
       if (ad || video.ended) this.wait.finish(false)
-      if (this.speech) this.reset()
+      if (this.audio) this.reset()
       this.ui.render('', '', pref.mode, false)
       return
     }
     if (!video.paused && video.readyState >= 2) this.started = true
     if (!this.started) return
-    if (this.speech) {
-      const line = this.speech.tick()
+    if (this.audio) {
+      if (!video.paused && performance.now() >= this.nextAudioCheck) void this.checkAudioTrack()
+      const time = video.currentTime
+      const line = this.speech?.tick()
+      if (!this.audio) return
+      const hit = this.audio.at(time)
+      if (hit || this.audio.covered(time) || !line) {
+        this.vision.suspend()
+        this.status = hit ? 'speaking' : this.blocked || 'listening'
+        if (hit && this.notice) {
+          this.ui.message('')
+          this.notice = false
+        }
+        this.ui.render(hit?.text ?? '', hit?.zh ?? '', pref.mode, !!hit)
+        return
+      }
       if (!this.speech) return
       this.status = line.zh ? 'speaking' : line.busy ? 'recognizing' : 'listening'
       if (line.zh && this.notice) {
@@ -523,15 +628,21 @@ class Playback {
     }
     const time = video.currentTime
     const i = locate(this.cues, time)
-    this.pump(i, time)
+    if (pref.keySet) this.pump(i, time)
     const c = this.cues[i],
       group = this.results.get(i)
     const waiting =
       c && !group && !this.failed.has(this.owner[i]) && this.pending >= 0 && c.start <= time + 6
+    if (!pref.keySet && !group) {
+      this.status = pref.permitted ? 'missing' : 'permission'
+      this.ui.render('', '', pref.mode, false)
+      return
+    }
     if (waiting && pref.sync) this.wait.begin()
     else this.wait.finish()
     if (!c || (c.start > time && (!group || this.cues[group.first].start > time))) {
-      this.vision.tick(this.selected)
+      if (this.results.size && (!group || !this.resultEpoch.has(group))) this.vision.suspend()
+      else this.vision.tick(this.selected)
       this.ui.render('', '', pref.mode, true)
       return
     }
@@ -539,17 +650,26 @@ class Playback {
       if (this.notice) this.ui.message('')
       this.notice = false
       const line = this.caption(group)
+      if (!this.resultEpoch.has(group)) {
+        this.vision.suspend()
+        this.status = 'ready'
+        this.ui.render(line.original, line.zh, pref.mode, true)
+        return
+      }
       const shown =
         this.vision.tick(this.selected, line, () => {
           const next = this.results.get(group.last + 1)
-          if (!next || this.cues[next.first].start - line.end > 1.2) return []
+          if (!next || !this.resultEpoch.has(next) || this.cues[next.first].start - line.end > 1.2)
+            return []
           return [this.caption(next)]
         }) ?? line
       this.ui.render(shown.original, shown.zh, pref.mode, true)
     } else {
+      if (this.blocked) this.status = this.blocked
       this.vision.tick(this.selected)
       this.ui.render(c.text, '', pref.mode, true)
       if (
+        pref.keySet &&
         pref.mode === 'only' &&
         !this.notice &&
         !this.failed.has(this.owner[i]) &&
@@ -568,7 +688,8 @@ class Playback {
       tracks: this.tracks,
       selected: this.selected,
       source: this.source,
-      count: this.speech?.count ?? this.cues.length,
+      cacheFailed: this.cacheFailed,
+      count: this.audio ? this.audio.lines.length + (this.speech?.count ?? 0) : this.cues.length,
       enabled: this.enabled,
     }
   }
@@ -644,13 +765,14 @@ chrome.runtime.onMessage.addListener((m, _s, reply) => {
   if (m.type === 'syncSetting') {
     pref.sync = m.enabled
     bufferSetting(current?.enabled)
-    if (current?.speech) current.reset()
+    if (current?.audioActive) current.reset()
     else if (!pref.sync) current?.wait.finish()
   }
   if (m.type === 'asrSetting') {
     pref.asr = m.enabled
     bufferSetting(current?.enabled)
-    if (current && (current.speech || ['none', 'audio'].includes(current.status))) current.reset()
+    if (current && (current.audioActive || ['none', 'audio'].includes(current.status)))
+      current.reset()
   }
   if (m.type === 'fonts') {
     pref.fonts = m.fonts

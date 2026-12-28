@@ -1,4 +1,5 @@
 import { test, expect, afterEach, mock, spyOn } from 'bun:test'
+import { AudioTimeline, type CachedLine } from '../src/cache'
 import { VideoContext } from '../src/context'
 import { Vision } from '../src/vision/player'
 import { Frames } from '../src/vision/frames'
@@ -98,6 +99,68 @@ function setup() {
     buffer: () => (buffered = true),
   }
 }
+
+test('回放已缓存的语音不创建音轨，不暂停，不提交任何请求', async () => {
+  const s = setup()
+  const captured = spyOn(s.video, 'captureStream')
+  const cached = new AudioTimeline([{ start: 0, end: 3, text: 'line', zh: '译文' }])
+  const hooks = { ...s.hooks, cached }
+  const live = new Speech(s.media, hooks, 'en', s.wait)
+  const ahead = new Ahead(s.media, hooks, 'en', s.wait, () => {})
+  for (const time of [0, 1, 2.9]) {
+    s.video.currentTime = time
+    live.tick()
+    ahead.tick()
+    await settle()
+    expect(s.video.paused).toBe(false)
+  }
+  expect(captured).not.toHaveBeenCalled()
+  expect(s.requests).toEqual([])
+  live.close()
+  ahead.close()
+  s.wait.dispose()
+})
+
+test('音频预读跨过两段缓存只提交中间缺失的两秒，不携带旧译文', async () => {
+  const s = setup()
+  s.buffer()
+  s.video.duration = 6
+  const lines: CachedLine[] = []
+  const saved = { text: 'private transcription', zh: '之前的译文' }
+  const cached = new AudioTimeline([
+    { ...saved, start: 0, end: 2 },
+    { ...saved, start: 4, end: 6 },
+  ])
+  const requests: any[] = []
+  const ahead = new Ahead(
+    s.media,
+    {
+      ...s.hooks,
+      cached,
+      save: (line) => lines.push(line),
+      request: async (m: any) => {
+        requests.push(m)
+        return s.hooks.request(m)
+      },
+    },
+    'en',
+    s.wait,
+    () => {},
+  )
+  ahead.tick()
+  s.video.currentTime = 2
+  for (let i = 0; i < 3; i++) {
+    ahead.tick()
+    await settle()
+  }
+  expect(s.requests).toEqual(['ahead', 'recognize', 'translate'])
+  expect(atob(requests[1].pcm).length).toBe(2 * 16000 * 2)
+  expect(requests[2].previous).toEqual([])
+  expect(requests[2].batch.before).toEqual([])
+  expect(lines).toEqual([{ start: 2, end: 4, text: 'Hello', zh: '你好' }])
+  ahead.close()
+  s.wait.dispose()
+})
 
 test('实时专名同步显示，关闭增强后不传递旧术语或历史', async () => {
   const s = setup()

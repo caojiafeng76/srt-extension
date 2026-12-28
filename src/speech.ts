@@ -1,3 +1,4 @@
+import type { AudioTimeline, CachedLine } from './cache'
 import { Segmenter, encodePCM, mono16, sampleRate } from './audio'
 import { applyNameEdits, rangeBatch, type Cue } from './core'
 import type { VideoContext } from './context'
@@ -15,9 +16,19 @@ interface Frame {
 declare const MediaStreamTrackProcessor: new (options: { track: MediaStreamTrack }) => {
   readable: ReadableStream<Frame>
 }
-type Chunk = { id: number; pcm: Int16Array; end: number; seconds: number; created: number }
+type Chunk = {
+  start: number
+  started: number
+  id: number
+  pcm: Int16Array
+  end: number
+  seconds: number
+  created: number
+}
 export interface Hooks {
   context?: VideoContext
+  cached?: AudioTimeline
+  save?: (line: CachedLine, started: number) => void
   valid: () => boolean
   request: (payload: object) => Promise<any>
   error: (code: string) => void
@@ -35,6 +46,7 @@ export class Speech {
   private pending = ''
   private shown?: Line & { until: number }
   private reviewing?: Line & { until: number }
+  private rate = 0
   private framesAt = 0
   private startedAt = 0
   private pausedAt = 0
@@ -97,6 +109,14 @@ export class Speech {
           )
             continue
           this.framesAt = performance.now()
+          const time = this.video.currentTime
+          if (this.hooks.cached?.covered(time)) {
+            this.finishGap(time)
+            continue
+          }
+          if (this.rate && this.rate !== this.video.playbackRate)
+            this.enqueue(this.split.flush(), 'pause', time, this.rate)
+          this.rate = this.video.playbackRate
           const planes = Array.from(
             { length: Math.min(2, value.numberOfChannels) },
             (_, planeIndex) => {
@@ -121,12 +141,35 @@ export class Speech {
       if (this.active() && !this.video.ended) this.hooks.error('audio')
     }
   }
-  private enqueue(pcm: Int16Array | undefined, reason: 'silence' | 'limit' | 'pause' | 'end') {
+  private finishGap(time: number) {
+    const span = this.hooks.cached?.covered(time)
+    if (!span) return
+    this.enqueue(this.split.flush(), 'pause', span.start)
+    this.lastEnd = span.end
+    this.shown = undefined
+    this.pending = ''
+  }
+  private enqueue(
+    pcm: Int16Array | undefined,
+    reason: 'silence' | 'limit' | 'pause' | 'end',
+    end = this.video.currentTime,
+    rate = this.video.playbackRate,
+  ) {
     if (!pcm || !this.active()) return
+    const start = Math.max(this.lastEnd, end - (pcm.length / sampleRate) * rate, 0)
+    if (end <= start) return
+    if (this.hooks.cached?.coverage.length) {
+      // Media time can drift from the frame clock. Never upload the cached prefix.
+      const size = Math.round(((end - start) / rate) * sampleRate)
+      if (size < 160) return
+      if (size < pcm.length) pcm = pcm.slice(-size)
+    }
     const seconds = pcm.length / sampleRate
-    this.lastEnd = this.video.currentTime
+    this.lastEnd = end
     const chunk = {
       id: ++this.generation,
+      start,
+      started: Date.now(),
       pcm,
       seconds,
       created: performance.now(),
@@ -166,7 +209,7 @@ export class Speech {
         if (this.stale(chunk) || performance.now() - created > 12000) continue
         const context = this.hooks.context
         const epoch = context?.epoch ?? 0
-        const start = Math.max(0, end - seconds * this.video.playbackRate)
+        const start = chunk.start
         const response = await this.hooks.request({
           type: 'recognize',
           pcm: encodePCM(pcm),
@@ -181,6 +224,7 @@ export class Speech {
         if (response.error) return this.hooks.error(response.error)
         const text: string = response.text
         if (!text) {
+          this.hooks.save?.({ start, end, text: '', zh: '' }, chunk.started)
           if (this.waiting === chunk) this.wait?.finish()
           continue
         }
@@ -221,6 +265,7 @@ export class Speech {
         if (result.error) return this.hooks.error(result.error)
         const zh = result.groups[0].zh
         cue.text = applyNameEdits(text, result.groups[0].edits)
+        this.hooks.save?.({ ...cue, zh }, chunk.started)
         context?.record({ ...cue, zh })
         this.history = [...this.history, cue].slice(-2)
         this.previous = [...this.previous, zh].slice(-2)
@@ -245,6 +290,12 @@ export class Speech {
   }
   tick() {
     const v = this.video
+    if (this.hooks.cached?.covered(v.currentTime)) {
+      this.finishGap(v.currentTime)
+      if (this.reader) this.release()
+      if (this.waiting) this.wait?.finish()
+      return { original: '', zh: '', busy: false }
+    }
     if (v.ended) {
       if (this.reader) {
         this.enqueue(this.split.flush(), 'end')

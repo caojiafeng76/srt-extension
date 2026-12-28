@@ -135,7 +135,7 @@ export function parseJson3(events: any[]): Cue[] {
   }
   return clean(raw)
 }
-export function locate(cues: Cue[], time: number) {
+export function locate(cues: readonly { end: number }[], time: number) {
   let lo = 0,
     hi = cues.length
   while (lo < hi) {

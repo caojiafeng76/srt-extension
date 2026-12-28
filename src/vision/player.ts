@@ -88,6 +88,9 @@ export class Vision {
     this.status = ''
     this.capturing = false
   }
+  suspend() {
+    if (this.capturing || this.current || this.token) this.reset()
+  }
   close() {
     this.version++
     this.reset()

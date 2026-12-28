@@ -92,6 +92,18 @@ with sync_playwright() as p:
     popup.locator("body").screenshot(path=str(root/'.work/popup.png'))
     tab.bring_to_front()
     tab.on("pageerror",lambda e: print('extension error',str(e)[:140]) if 'chrome-extension://' in str(e.stack) else None)
+    # Read the actual extension IDB from its own origin.
+    def saved():
+        return popup.evaluate("""async()=>{const db=await new Promise(resolve=>{
+            const req=indexedDB.open('shuangmu-subtitles'); req.onsuccess=()=>resolve(req.result)})
+            return new Promise(resolve=>{
+              const req=db.transaction('lines').objectStore('lines').getAll()
+              req.onsuccess=()=>{db.close();resolve(req.result)}
+            })
+        }""")
+    def clear_cache(vid=None):
+        result=popup.evaluate("id=>chrome.runtime.sendMessage(id?{type:'cacheClear',id}:{type:'cacheClear'})",vid)
+        assert result=={},result
     def info():
         return sw.evaluate("""async ()=>{let [t]=await chrome.tabs.query({url:'https://www.youtube.com/*'});return await chrome.tabs.sendMessage(t.id,{type:'info'}).catch(()=>null)}""")
     def wait_status():
@@ -400,6 +412,8 @@ with sync_playwright() as p:
             assert (700<held<3000 if variant=='1' else 5800<held<7200)
             assert not tab.evaluate('video.paused')
             if variant=='1':assert zh.text_content()=='我很期待见到你。'
+        # Independent pre-read timing test needs a cold audio cache.
+        clear_cache('NNNNNNNNNNN')
         sw.evaluate('self.delay=100;self.asrDelay=3000')
         tab.goto('https://www.youtube.com/watch?v=NNNNNNNNNNN&buffer=1',wait_until='domcontentloaded')
         tab.wait_for_function('stops.length===2 && video.paused',timeout=13000)
@@ -502,14 +516,22 @@ with sync_playwright() as p:
         switch('openai')
         assert popup.input_value('#key')=='' and popup.locator('#remove').is_hidden()
         assert popup.input_value('#model')=='gpt-6-luna'
-        assert wait_status()=='missing'
+        assert wait_status()=='ready' and sw.evaluate("self.calls")==1
+        assert tab.locator('.sm-layer .zh').text_content()=='我很期待见到你。'
         save_key('sk-test-openai-only')
         assert wait_status()=='ready'
+        assert sw.evaluate('[self.calls,self.lastModel,self.asrCalls]')==[1,'deepseek-flash',0]
+        assert sw.evaluate('self.summaries.length')==1
+        clear_cache(sample)
+        assert load(sample)=='ready'
         assert sw.evaluate('[self.calls,self.lastModel,self.asrCalls]')==[2,'gpt-6-luna',0]
         popup.locator('body').screenshot(path=str(root/'.work/openai-popup.png'))
         popup.select_option('#model','gpt-6.2-sol')
         tab.wait_for_timeout(400)
         assert sw.evaluate('self.calls')==2 and info()['status']=='ready'
+        assert load(sample)=='ready'
+        assert sw.evaluate('[self.calls,self.lastModel]')==[2,'gpt-6-luna']
+        clear_cache(sample)
         assert load(sample)=='ready'
         assert sw.evaluate('[self.calls,self.lastModel]')==[3,'gpt-6.2-sol']
         popup.select_option('#model','gpt-6-luna')
@@ -528,6 +550,16 @@ with sync_playwright() as p:
         assert wait_status()=='speaking'
         assert sw.evaluate('self.lastModel')=='gpt-6-luna'
         assert 'PyTorch Tutorial' in sw.evaluate('self.hints[0].prompt')
+        before=sw.evaluate('[self.calls,self.asrCalls,self.summaries.length]')
+        # Recognition was switched on mid-video. Replay the actual saved
+        # interval, excluding audio played before the user enabled it.
+        segment=next(x for x in saved() if x['text']=='Spoken line 1')
+        tab.evaluate("t=>{video.currentTime=t; video.play()}",(segment['start']+segment['end'])/2)
+        tab.wait_for_function('!video.seeking')
+        tab.wait_for_timeout(250)
+        tab.locator('.sm-layer .orig',has_text='Spoken line 1').wait_for(timeout=4500)
+        assert before==sw.evaluate('[self.calls,self.asrCalls,self.summaries.length]'),(before,segment,sw.evaluate('[self.calls,self.asrCalls,self.summaries.length]'))
+        print('Realtime audio replay without additional requests OK',flush=True)
         tab.evaluate('video.pause()')
         tab.goto('https://www.youtube.com/watch?v=NNNNNNNNNNN&buffer=1')
         assert wait_status()=='speaking'
@@ -540,6 +572,7 @@ with sync_playwright() as p:
         assert audio_calls==sw.evaluate('self.asrCalls')
         # Complete an old transcription after switching providers. Its text
         # must not get translated with either key, even if fetch ignores abort.
+        clear_cache('NNNNNNNNNNN')
         sw.evaluate('self.holdAudio=true')
         tab.goto('https://www.youtube.com/watch?v=NNNNNNNNNNN&buffer=1')
         for _ in range(60):
@@ -561,7 +594,9 @@ with sync_playwright() as p:
         switch('deepseek')
         assert wait_status()=='ready' and sw.evaluate('self.lastModel')=='deepseek-flash'
         switch('openai')
-        assert wait_status()=='auth'
+        assert wait_status()=='ready'
+        clear_cache('OOOOOOOOOOO')
+        assert load('OOOOOOOOOOO')=='auth'
         assert popup.evaluate("chrome.permissions.remove({origins:['https://api.openai.com/*']})")
         assert wait_status()=='permission'
         popup.locator('#grant').wait_for(state='visible')
@@ -574,7 +609,9 @@ with sync_playwright() as p:
         open_fixture()
         assert popup.input_value('#provider')=='openai' and popup.input_value('#model')=='gpt-6.2-sol'
         assert popup.input_value('#key')=='' and popup.locator('#remove').is_visible()
-        assert load(sample)=='ready' and sw.evaluate('self.lastModel')=='gpt-6.2-sol'
+        assert load(sample)=='ready' and sw.evaluate('self.calls===0 && self.summaries.length===0')
+        print('Reopened profile, cross-provider and keyless cache OK',flush=True)
+        clear_cache('NNNNNNNNNNN')
         sw.evaluate('self.termTest=true;self.termCount=0')
         tab.goto('https://www.youtube.com/watch?v=NNNNNNNNNNN&buffer=1')
         tab.locator('.sm-layer .orig',has_text='We use PyTorch.').wait_for(timeout=12000)
@@ -582,10 +619,16 @@ with sync_playwright() as p:
         assert sw.evaluate("self.hints.some(x=>x.keywords.includes('PyTorch'))")
         assert sw.evaluate("self.summaries.filter(x=>x.excerpt.includes('introductory')).length===1")
         sw.evaluate('self.termTest=false')
+        tab.wait_for_timeout(500)
+        before=sw.evaluate('[self.calls,self.asrCalls,self.summaries.length]')
+        tab.reload()
+        tab.locator('.sm-layer .orig',has_text='We use PyTorch.').wait_for(timeout=6500)
+        assert before==sw.evaluate('[self.calls,self.asrCalls,self.summaries.length]')
+        print('Buffered audio replay without additional requests OK',flush=True)
         assert load(sample)=='ready'
         popup.once('dialog',lambda dialog:dialog.accept())
         popup.click('#remove')
-        assert wait_status()=='missing'
+        assert wait_status()=='ready'
         switch('deepseek')
         assert wait_status()=='ready'
         assert sw.evaluate("async()=>{const p=await chrome.storage.local.get(null);return p.key==='sk-simulation-only'&&!p.openaiKey}")
@@ -622,7 +665,78 @@ with sync_playwright() as p:
         assert not popup.locator('#context').is_checked()
         assert popup.input_value('#contextMinutes')=='1'
         assert load('CCCCCCCCCCC')=='ready'
-        assert sw.evaluate('self.summaries.length===0 && !self.translations[0].context')
+        # The fixture deliberately changed contents after restart.
+        assert sw.evaluate('self.summaries.length===0 && self.calls===1 && !self.translations[0].context')
+        assert load('CCCCCCCCCCC')=='ready'
+        assert sw.evaluate('self.calls===1')
+        changed=json.loads(json.dumps(data))
+        changed['events'][2]['segs'][0]['utf8']='Changed sentence.'
+        ctx.route('https://www.youtube.com/api/timedtext?v=CCCCCCCCCCC*',lambda r:r.fulfill(json=changed))
+        assert load('CCCCCCCCCCC')=='ready'
+        tab.wait_for_timeout(500)
+        assert sw.evaluate('self.calls===2 && self.translations.at(-1).rows.length===1 && self.translations.at(-1).rows[0].id===2')
+        assert sw.evaluate('!self.translations.at(-1).previous?.length')
+        print('Unchanged timeline reused, updated row translated once',flush=True)
+        active=sw.evaluate("async()=>(await chrome.tabs.query({url:'https://www.youtube.com/*'}))[0].id")
+        popup.add_init_script("chrome.tabs.query=async()=>[{id:"+str(active)+"}]")
+        popup.reload()
+        def click_clear(name):
+            popup.once('dialog',lambda dialog:dialog.accept())
+            popup.locator('#'+name+':enabled').click(timeout=3500)
+            popup.locator('#result',has_text='已清除').wait_for(timeout=3500)
+        before=saved()
+        assert any(x['video']=='CCCCCCCCCCC' for x in before)
+        assert any(x['video']==sample for x in before)
+        click_clear('clearVideo')
+        assert saved()==[x for x in before if x['video']!='CCCCCCCCCCC']
+        assert tab.locator('.sm-layer .zh').is_visible()
+        popup.reload()
+        click_clear('clear')
+        assert saved()==[]
+        assert sw.evaluate("async()=>!!(await chrome.storage.local.get('key')).key")
+        sw.evaluate('self.delay=1000')
+        load(sample,immediate=True)
+        for _ in range(30):
+            if sw.evaluate('self.calls')==3:break
+            tab.wait_for_timeout(100)
+        assert sw.evaluate('self.calls')==3
+        clear_cache(sample)
+        tab.wait_for_timeout(1400)
+        assert saved()==[] and tab.locator('.sm-layer .zh').is_visible()
+        sw.evaluate('self.delay=100')
+        assert load(sample)=='ready'
+        original=saved()
+        assert original and all(604790000<x['expires']-sw.evaluate('Date.now()')<=604800000 for x in original)
+        sw.evaluate('self.now=Date.now; Date.now=()=>self.now()+6*86400000')
+        assert load(sample)=='ready' and saved()==original and sw.evaluate('self.calls')==4
+        sw.evaluate('Date.now=()=>self.now()+7*86400000')
+        assert load(sample)=='ready' and sw.evaluate('self.calls')==5
+        assert min(x['expires'] for x in saved())>max(x['expires'] for x in original)
+        sw.evaluate('Date.now=self.now')
+        print('Popup clears, delayed write, seven-day expiry and no renewal OK',flush=True)
+        # Two content scripts translate disjoint sections of the same track.
+        clear_cache(sample)
+        other=ctx.new_page()
+        for page in (tab,other):
+            page.goto('https://www.youtube.com/watch?v='+sample)
+        sw.evaluate("""async()=>{
+          const tabs=await chrome.tabs.query({url:'https://www.youtube.com/*'})
+          await Promise.all(tabs.map((tab,i)=>chrome.scripting.executeScript({
+            target:{tabId:tab.id},args:[i?1201:10.5],func:time=>{
+              Object.defineProperties(document.querySelector('video'),{
+                paused:{value:false},readyState:{value:4},currentTime:{value:time}})
+            }
+          })))
+        }""")
+        for page in (tab,other):
+            page.locator('.sm-layer .zh').wait_for(timeout=5000)
+        for _ in range(20):
+            if len(saved())==3:break
+            tab.wait_for_timeout(100)
+        assert [r['start'] for r in saved()]==[10,15,1200]
+        other.close()
+        assert load(sample)=='ready' and sw.evaluate('self.calls')==7
+        print('Concurrent writes preserved both sections of the timeline',flush=True)
         # Simulate an upgrade with an existing key, without opening the popup.
         popup.close()
         tab.goto('about:blank')

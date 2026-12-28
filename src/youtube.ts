@@ -39,6 +39,20 @@ export async function youtube(id: string, trackId: string) {
     (!asr.length && audio.length === 1 ? defaultLang : '') ||
     ''
   if (!trackId) {
+    // Do not use an inferred language to identify different dubbed tracks.
+    let audioId = ''
+    try {
+      const track = player.getAudioTrack?.()
+      const selected = track?.id ?? track?.audioTrackId
+      if (typeof selected === 'string') audioId = selected
+    } catch {}
+    const choices = new Set(
+      (response.streamingData?.adaptiveFormats ?? [])
+        .map((f: any) => f.audioTrack?.id)
+        .filter(Boolean),
+    )
+    const multipleAudio = audio.length > 1 || choices.size > 1
+    const audioSource = audioId || (multipleAudio ? '' : 'default')
     const canListen =
       !tracks.length &&
       (!response.captions || Array.isArray(cc?.captionTracks)) &&
@@ -51,6 +65,9 @@ export async function youtube(id: string, trackId: string) {
       tracks,
       lang,
       canListen,
+      audioSource,
+      multipleAudio,
+      lengthSeconds: Number(video.lengthSeconds) || 0,
       title,
       blocked:
         response.playabilityStatus?.status !== 'OK' ||

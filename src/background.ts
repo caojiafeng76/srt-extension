@@ -1,3 +1,4 @@
+import { cacheCommand } from './cacheStore'
 import {
   authorization,
   configure,
@@ -10,7 +11,7 @@ import { youtube } from './youtube'
 import { contextMinutes, readHints } from './context'
 import { summarize, translate } from './translation'
 import { openAIPermission, service } from './providers'
-import { type Batch, type Group, isChinese } from './core'
+import { type Batch, isChinese } from './core'
 import { readFonts } from './fonts'
 import { recognize } from './asr'
 
@@ -104,27 +105,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
     if (changes.fonts) void broadcast({ type: 'fonts', fonts: readFonts(changes.fonts.newValue) })
   }
 })
-let write = Promise.resolve()
-function save(name: string, groups: Group[]) {
-  write = write
-    .then(async () => {
-      const saved = await session.get(null)
-      const entries = Object.entries(saved)
-        .filter(([k]) => k.startsWith('cc:'))
-        .sort((a, b) => (a[1] as any).at - (b[1] as any).at)
-      let bytes = await session.getBytesInUse(null)
-      const drop: string[] = []
-      for (const [k, v] of entries) {
-        if (bytes < 4 * 1024 * 1024 - 64000) break
-        drop.push(k)
-        bytes -= new TextEncoder().encode(JSON.stringify(v)).length + k.length
-      }
-      if (drop.length) await session.remove(drop)
-      await session.set({ [name]: { groups, at: Date.now() } })
-    })
-    .catch(() => {})
-  return write
-}
+void cacheCommand({ type: 'prune' }).catch(() => {})
 let active = 0
 const queue: Array<() => void> = []
 const idle: Array<() => void> = []
@@ -168,6 +149,15 @@ async function slot<T>(run: () => Promise<T>, low = false, signal?: AbortSignal)
 }
 async function handle(m: any, sender: chrome.runtime.MessageSender) {
   await restricted
+  if (m.type === 'cacheClear') {
+    if (
+      sender.id !== chrome.runtime.id ||
+      sender.url !== chrome.runtime.getURL('popup.html') ||
+      (m.id !== undefined && (typeof m.id !== 'string' || !/^[a-zA-Z0-9_-]{11}$/.test(m.id)))
+    )
+      throw Error('read')
+    return cacheCommand(m)
+  }
   if (m.type === 'configureVision') return configure(m, sender)
   const tabId = sender.tab?.id
   const u = new URL(sender.url || 'about:blank')
@@ -225,7 +215,7 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
       fonts: readFonts(pref.fonts),
     }
   }
-  if (!key || m.provider !== provider || m.revision !== revision) throw Error('missing')
+  if (m.provider !== provider || m.revision !== revision) throw Error('missing')
   if (!/^[a-zA-Z0-9_-]{11}$/.test(m.id)) throw Error('read')
   // Use the current tab, not sender.url, which can predate SPA navigation.
   const tab = await chrome.tabs.get(tabId)
@@ -244,6 +234,9 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
     })
     return result[0]?.result || { error: 'read' }
   }
+  if (m.type === 'source') return source(m.track || '')
+  if (m.type === 'cacheRead' || m.type === 'cacheWrite') return cacheCommand(m)
+  if (!key) throw Error('missing')
   if (m.type === 'visionState') {
     if (
       m.model !== model ||
@@ -257,7 +250,6 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
     await local.set({ contextNotified: true })
     return {}
   }
-  if (m.type === 'source') return source(m.track || '')
   if (m.type === 'ahead' && pref.sync !== false && pref.asr !== false && Number.isFinite(m.time)) {
     const result = await chrome.scripting.executeScript({
       target: { tabId, frameIds: [0] },
@@ -347,36 +339,23 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
         signal.throwIfAborted()
         // Recheck late caption tracks and ad transitions before sending any audio.
         const meta = await source('')
-        if (meta.error || meta.tracks?.length !== 0 || !meta.canListen) throw Error('recheck')
+        if (
+          meta.error ||
+          meta.tracks?.length !== 0 ||
+          !meta.canListen ||
+          meta.audioSource !== m.audioTrack
+        )
+          throw Error('recheck')
         await beforeSend()
         const text = await recognize(m.pcm, key, signal, provider, context)
         signal.throwIfAborted()
         return { text }
       })
-    const signature = JSON.stringify([
-      m.id,
-      m.track,
-      provider,
-      model,
-      3,
-      enabled,
-      batch,
-      m.previous,
-      context,
-    ])
-    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(signature))
-    const name = 'cc:' + btoa(String.fromCharCode(...new Uint8Array(hash)))
-    const data = (await session.get(name))[name] as { groups: Group[] } | undefined
-    signal.throwIfAborted()
-    if (data?.groups) {
-      void save(name, data.groups)
-      return { groups: data.groups }
-    }
     return await slot(async () => {
       signal.throwIfAborted()
       await beforeSend()
       const groups = await translate(batch, key, signal, m.previous, model, context, speech)
-      if (!signal.aborted) await save(name, groups)
+      signal.throwIfAborted()
       return { groups }
     })
   } catch (err) {

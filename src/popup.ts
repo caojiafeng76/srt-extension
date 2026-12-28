@@ -114,6 +114,7 @@ function mask(set: boolean) {
 async function refresh() {
   const data = await tell({ type: 'info' })
   info = data ?? undefined
+  el<HTMLButtonElement>('clearVideo').disabled = !info?.id
   await vision()
   if (!data) return
   el('status').textContent = errors[data.status] || '正在准备字幕'
@@ -161,7 +162,11 @@ async function refresh() {
     if (!data.selected) track.prepend(new Option('请选择原字幕', ''))
     track.value = data.selected
   }
-  el('details').textContent = data.count ? data.source + ' · ' + data.count + ' 条字幕' : ''
+  el('details').textContent = data.cacheFailed
+    ? '缓存读写失败，重看可能需要重新翻译'
+    : data.count
+      ? data.source + ' · ' + data.count + ' 条字幕'
+      : ''
 }
 async function showService() {
   const prefs = await local.get(['provider', 'openaiModel', 'key', 'openaiKey'])
@@ -298,11 +303,20 @@ async function init() {
     mask(false)
     result('密钥已删除')
   }
-  el('clear').onclick = async () => {
-    const names = Object.keys(await chrome.storage.session.get(null))
-    await chrome.storage.session.remove(names.filter((name) => name.startsWith('cc:')))
-    result('已清除')
+  async function clearCache(all: boolean) {
+    const id = all ? undefined : info?.id
+    if (!all && !id) return
+    if (!confirm(all ? '清除所有视频的字幕缓存？' : '清除当前视频的全部字幕缓存？')) return
+    try {
+      const reply = await chrome.runtime.sendMessage({ type: 'cacheClear', id })
+      if (!reply || reply.error) throw Error()
+      result('已清除，刷新视频后生效')
+    } catch {
+      result('清除失败，请重试', true)
+    }
   }
+  el('clearVideo').onclick = () => clearCache(false)
+  el('clear').onclick = () => clearCache(true)
   await refresh()
   setInterval(refresh, 800)
 }

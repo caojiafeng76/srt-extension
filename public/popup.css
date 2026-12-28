@@ -311,9 +311,19 @@ i {
 .error i {
   background: #c3682a;
 }
+.cache {
+  border-top: 1px solid #e0e9e9;
+  padding-top: 9px;
+  margin-top: 8px;
+  gap: 10px;
+  font-size: 12px;
+  color: #577177;
+}
+.cache button { font-size: inherit; }
+#clearVideo { margin-left: auto; }
+.cache button:disabled { cursor: default; color: #74888b; text-decoration: none; }
 #toggle,
-#remove,
-#clear {
+#remove {
   margin-left: auto;
   font-size: 12px;
 }

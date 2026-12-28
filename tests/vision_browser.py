@@ -93,6 +93,9 @@ with sync_playwright() as pw, TemporaryDirectory(ignore_cleanup_errors=True) as 
         (root/'.work').mkdir(exist_ok=True)
         popup.locator('body').screenshot(path=str(root/'.work/vision-popup.png'))
         click('visionOnce')
+        def fresh_video():
+            assert popup.evaluate("chrome.runtime.sendMessage({type:'cacheClear'})")=={}
+            tab.reload()
         def corrected():
             tab.locator('.sm-layer .zh',has_text='开启行级安全策略').wait_for(timeout=5500)
             assert tab.locator('.sm-layer .orig').text_content()=='Turn this on.'
@@ -116,9 +119,14 @@ with sync_playwright() as pw, TemporaryDirectory(ignore_cleanup_errors=True) as 
         assert sw.evaluate('visionCalls.length')==1
         click('visionAction')
         click('visionRemember')
+        tab.wait_for_timeout(1000)
+        assert sw.evaluate('visionCalls.length')==1
+        assert tab.locator('.sm-layer .zh').text_content()=='打开它。'
+        fresh_video()
+        play()
         corrected()
         sw.evaluate('self.hold=true')
-        tab.reload()
+        fresh_video()
         play()
         for _ in range(40):
             if sw.evaluate('!!self.release'):break
@@ -137,15 +145,17 @@ with sync_playwright() as pw, TemporaryDirectory(ignore_cleanup_errors=True) as 
         assert sw.evaluate('visionCalls.length')==3
         click('visionAction')
         click('visionRemember')
+        fresh_video()
+        play()
         corrected()
         assert sw.evaluate('visionCalls.at(-1).model')=='gpt-6-luna'
         sw.evaluate("chrome.storage.local.set({openaiModel:'gpt-6.2-sol'})")
-        tab.reload()
+        fresh_video()
         play()
         corrected()
         assert sw.evaluate('visionCalls.at(-1).model')=='gpt-6.2-sol'
         total=sw.evaluate('visionCalls.length')
-        tab.reload()
+        fresh_video()
         ctx.route('https://example.org/blocked.webm',lambda r:r.fulfill(body=base64.b64decode(webm.split(',')[1]),content_type='video/webm'))
         tab.evaluate("async()=>{v.src='https://example.org/blocked.webm';v.playbackRate=.2;await v.play()}")
         tab.locator('.sm-layer .zh',has_text='打开它').wait_for()
@@ -153,7 +163,7 @@ with sync_playwright() as pw, TemporaryDirectory(ignore_cleanup_errors=True) as 
         assert sw.evaluate('visionCalls.length')==total
         print('OpenAI model routing, provider separation and cross-origin fallback OK',flush=True)
         sw.evaluate("chrome.storage.local.set({visionLimit:60,visionUsage:Array(60).fill(Date.now())})")
-        tab.reload()
+        fresh_video()
         play()
         popup.locator('#visionState',has_text='已达上限').wait_for()
         tab.wait_for_timeout(800)

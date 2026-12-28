@@ -83,6 +83,7 @@ export class Ahead {
     }
   }
   private async load() {
+    const started = Date.now()
     const time = this.live ? this.video.currentTime : this.cursor
     const data = await this.hooks.request({ type: 'ahead', time, last: this.lastStart })
     if (!this.active()) return
@@ -115,7 +116,32 @@ export class Ahead {
       from = tail
     }
     const planes = Array.from({ length: audio.numberOfChannels }, (_, i) => audio.getChannelData(i))
-    this.queue = splitAhead(planes, data.start, from)
+    const gaps = this.hooks.cached?.gaps(Math.max(data.start, from), end) ?? [
+      { start: Math.max(data.start, from), end },
+    ]
+    this.queue = gaps.flatMap((gap) => {
+      const lo = Math.ceil((gap.start - data.start) * sampleRate)
+      const hi = Math.floor((gap.end - data.start) * sampleRate)
+      const base = data.start + lo / sampleRate
+      const segments = splitAhead(
+        planes.map((p) => p.subarray(lo, hi)),
+        base,
+        base,
+      )
+      // Only the decoded portions outside voiced segments are known quiet.
+      // A segment still queued or skipped on seek must remain a cache miss.
+      let quiet = base
+      const saveSilence = (until: number) => {
+        if (until - quiet >= 1 / sampleRate)
+          this.hooks.save?.({ start: quiet, end: until, text: '', zh: '' }, started)
+      }
+      for (const segment of segments) {
+        saveSilence(segment.start)
+        quiet = segment.end
+      }
+      saveSilence(data.start + hi / sampleRate)
+      return segments
+    })
     if (this.live) {
       this.completed += this.live.count
       this.live.close()
@@ -143,6 +169,7 @@ export class Ahead {
       if (end > this.video.currentTime) {
         const context = this.hooks.context
         const epoch = context?.epoch
+        const started = Date.now()
         const reply = await this.hooks.request({
           type: 'recognize',
           pcm: encodePCM(pcm),
@@ -155,6 +182,7 @@ export class Ahead {
           return
         }
         if (reply.error) return this.hooks.error(reply.error)
+        if (!reply.text) this.hooks.save?.({ start, end, text: '', zh: '' }, started)
         if (reply.text && end > this.video.currentTime) {
           const cue = { start, end, text: reply.text }
           const before = this.lines.slice(-2).filter((c) => c.epoch === epoch && start - c.end < 12)
@@ -177,6 +205,7 @@ export class Ahead {
             if (end > this.video.currentTime) {
               const { zh, edits } = result.groups[0]
               cue.text = applyNameEdits(cue.text, edits)
+              this.hooks.save?.({ ...cue, zh }, started)
               context?.record({ ...cue, zh })
               this.lines.push({ ...cue, zh, epoch })
               this.lines = this.lines.slice(-14)
@@ -196,6 +225,14 @@ export class Ahead {
   tick() {
     const v = this.video,
       time = v.currentTime
+    const hit = this.hooks.cached?.covered(time)
+    if (hit) {
+      this.wait.finish()
+      if (this.live) this.live.tick()
+      if (!this.queue.length && !this.busy && this.cursor < hit.end)
+        this.cursor = this.covered = hit.end
+      return { original: '', zh: '', busy: false }
+    }
     if (this.live) {
       const line = this.live.tick()
       if (!v.ended && !v.paused && this.live.resumeFrom !== undefined) void this.pump()
