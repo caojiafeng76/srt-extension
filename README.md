@@ -1,12 +1,12 @@
 # 双幕 · YouTube 与 B 站字幕翻译
 
-[GitHub 下载](https://github.com/caojiafeng76/srt-extension/releases/download/v0.8.0/shuangmu-0.8.0.zip) · [Gitee 下载](https://gitee.com/caojiafeng/srt-extension/releases/download/v0.8.0/shuangmu-0.8.0.zip) · [隐私政策](PRIVACY.md) · [反馈问题](https://github.com/caojiafeng76/srt-extension/issues)
+[GitHub 下载](https://github.com/caojiafeng76/srt-extension/releases/download/v0.9.0/shuangmu-0.9.0.zip) · [Gitee 下载](https://gitee.com/caojiafeng/srt-extension/releases/download/v0.9.0/shuangmu-0.9.0.zip) · [隐私政策](PRIVACY.md) · [反馈问题](https://github.com/caojiafeng76/srt-extension/issues)
 
 在 Chrome 桌面版观看 YouTube 普通视频、直播回放和 B 站普通投稿。双幕优先读取人工字幕或平台自动字幕，用自己的 DeepSeek 或 OpenAI API Key 生成按语义断句的简体中文。没有字幕轨时，默认自动识别视频语音并生成双语字幕。不处理正在进行的直播、Shorts、内嵌播放器或其他网站。
 
 ## 在 B 站使用
 
-从本项目构建并加载扩展后，在双幕弹窗勾选「启用 B 站普通视频」，允许访问 www.bilibili.com。上方的 0.8.0 发布包只支持 YouTube。B 站仅处理普通投稿播放页，包括多 P、合集和自动连播。切换投稿或分 P 后会重新选择字幕。番剧影视、直播间和嵌入式播放器不在范围内。
+安装双幕 0.9.0 或更新版本后，在双幕弹窗勾选「启用 B 站普通视频」，允许访问 www.bilibili.com。B 站仅处理普通投稿播放页，包括多 P、合集和自动连播。切换投稿或分 P 后会重新选择字幕。番剧影视、直播间和嵌入式播放器不在范围内。
 
 - **字幕来源**。中文原声跳过。其余视频优先用 B 站英文原字幕，其次用 B 站自动生成的英文字幕。字幕列表缺少文件地址时，双幕可以临时选中播放器的英文字幕，读取带时间的原文后恢复之前的选择。也可在扩展中手动选择其他外语字幕。字幕需要登录或读取失败时会提示重试，不会因此上传音频。
 - **语音识别**。切换分 P 时会等待播放器加载字幕菜单，并复查当前分 P 的字幕列表。没有英文字幕时，仍会优先使用可用的其他外语原字幕。确认只有中文轨或没有字幕且已开启「缺少原字幕时自动识别语音」后才会使用语音识别。同步开启时优先预读，预读不可用则实时收音。
@@ -24,7 +24,7 @@
 
 ## 安装与使用
 
-**升级到 0.8.0** 时，将 `shuangmu-0.8.0.zip` 解压到原安装目录，覆盖旧文件，在 `chrome://extensions/` 中点击双幕的「重新加载」，再刷新 YouTube 页面。保留原安装目录和扩展即可沿用已有设置。升级后翻译的字幕和时间轴会在本机保留 7 天，可在扩展弹窗中清除当前视频或全部字幕缓存。
+**升级到 0.9.0** 时，将 `shuangmu-0.9.0.zip` 解压到原安装目录，覆盖旧文件，在 `chrome://extensions/` 中点击双幕的「重新加载」，再刷新已打开的 YouTube 和 B 站视频页面。保留原安装目录和扩展即可沿用已有设置。首次使用 B 站翻译时，请在弹窗中勾选「启用 B 站普通视频」并授权。
 
 1. 用 Chrome 120 或更新版本打开 `chrome://extensions/`，打开右上角的「开发者模式」。
 2. 将 [GitHub Releases 中的扩展 ZIP](https://github.com/caojiafeng76/srt-extension/releases/latest) 解压到固定位置，点「加载已解压的扩展程序」，选择直接包含 `manifest.json` 的文件夹。如果从源码构建，选择生成的 `dist` 目录。安装后请保留这个文件夹。
