@@ -10,6 +10,7 @@ const files = [
   'background.js',
   'player.js',
   'preload.js',
+  'biliPreload.js',
   'popup.js',
   'popup.css',
   'popup.html',

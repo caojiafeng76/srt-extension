@@ -3,7 +3,7 @@ import { AudioTimeline, type CachedLine } from '../src/cache'
 import { VideoContext } from '../src/context'
 import { Vision } from '../src/vision/player'
 import { Frames } from '../src/vision/frames'
-import { Speech } from '../src/speech'
+import { Speech, speechCues } from '../src/speech'
 import { Ahead } from '../src/ahead'
 import { SubtitleWait } from '../src/wait'
 
@@ -55,10 +55,12 @@ function setup() {
     },
   })
   const media = video as unknown as HTMLVideoElement
+  const stages: Array<string | undefined> = []
   const wait = new SubtitleWait(
     media,
     () => true,
     () => {},
+    (stage) => stages.push(stage),
   )
   const error = mock((_code: string) => {})
   const requests: string[] = []
@@ -90,6 +92,7 @@ function setup() {
     media,
     video,
     wait,
+    stages,
     hooks,
     frames,
     stop,
@@ -254,11 +257,13 @@ test('实时识别在自然停顿时暂停，等待和阅读期间保持连接�
   await s.frames(0.7, false)
   expect(s.video.paused).toBeTrue()
   expect(speech.tick().zh).toBe('你好')
+  expect(s.stages).toEqual(['recognize', 'translate', 'ready'])
   s.advance(700)
   expect(speech.tick().zh).toBe('你好')
   expect(s.stop).not.toHaveBeenCalled()
   s.advance(400)
   expect(speech.tick().zh).toBe('')
+  expect(s.stages.at(-1)).toBeUndefined()
   expect(s.video.paused).toBeFalse()
   await s.frames(1)
   await s.frames(0.7, false)
@@ -269,6 +274,66 @@ test('实时识别在自然停顿时暂停，等待和阅读期间保持连接�
   speech.close()
   s.wait.dispose()
 })
+
+for (const mode of ['live', 'ahead', 'avoid', 'skip']) {
+  test('同一段语音中的三句话依次显示，保留每句译文和时间 ' + mode, async () => {
+    const s = setup()
+    const text = ['Open it.', 'Save it.', 'Run it!']
+    const zh = ['打开。', '保存。', '运行！']
+    const saved: CachedLine[] = []
+    const calls: string[] = []
+    const hooks = {
+      ...s.hooks,
+      originalOnly: () => mode === 'avoid',
+      save: (line: CachedLine) => saved.push(line),
+      request: async (m: any) => {
+        if (m.type === 'ahead') return s.hooks.request(m)
+        calls.push(m.type)
+        if (m.type === 'recognize') return { text: text.join(' ') }
+        expect(m.batch.rows.map((r: any) => r.text)).toEqual(text)
+        return { groups: zh.map((zh) => ({ zh })) }
+      },
+    }
+    s.buffer()
+    const reader =
+      mode === 'ahead'
+        ? new Ahead(s.media, hooks, 'en', s.wait, () => {})
+        : new Speech(s.media, hooks, 'en', s.wait)
+    reader.tick()
+    if (mode === 'ahead') {
+      await settle()
+      reader.tick()
+      await settle()
+    } else {
+      await s.frames(2)
+      await s.frames(0.7, false)
+    }
+    expect(calls).toEqual(mode === 'avoid' ? ['recognize'] : ['recognize', 'translate'])
+    expect(saved.map((l) => l.text)).toEqual(text)
+    expect(saved[1].end).toBe(saved[2].start)
+    expect(reader.count).toBe(3)
+    for (let i = 0; i < 3; i++) {
+      if (mode === 'ahead') s.video.currentTime = saved[i].start
+      const line = reader.tick()
+      expect(line.original).toBe(text[i])
+      expect(line.zh).toBe(mode === 'avoid' ? '' : zh[i])
+      expect(s.video.paused).toBe(mode !== 'ahead')
+      if (mode === 'skip') {
+        await s.video.play()
+        expect(reader.tick().original).toBe('')
+        break
+      }
+      s.advance(1010)
+    }
+    if (mode !== 'ahead') {
+      expect(reader.tick().zh).toBe('')
+      expect(s.video.paused).toBeFalse()
+    }
+    expect(s.error).not.toHaveBeenCalled()
+    reader.close()
+    s.wait.dispose()
+  })
+}
 
 test('关闭同步后，实时识别仍可翻译，检测到停顿也不暂停', async () => {
   const s = setup()
@@ -296,10 +361,50 @@ test('识别到静音或噪声但没有文本时，立即放行', async () => {
   s.wait.dispose()
 })
 
-test('六秒硬切和用户自己暂停均不触发同步等待', async () => {
+test('B 站连续说话到分段上限时也等待本段译文，读完后继续播放', async () => {
+  const s = setup()
+  const speech = new Speech(s.media, { ...s.hooks, pauseAtLimit: true }, 'en', s.wait)
+  speech.tick()
+  s.video.duration = 60
+  await s.frames(5)
+  expect(s.video.paused).toBeFalse()
+  expect(s.requests).toHaveLength(0)
+  await s.frames(1)
+  expect(s.video.paused).toBeTrue()
+  expect(speech.tick().zh).toBe('你好')
+  s.advance(1100)
+  expect(speech.tick().zh).toBe('')
+  expect(s.video.paused).toBeFalse()
+  speech.close()
+  s.wait.dispose()
+})
+
+test('连续两段收音均不超过 6 秒', async () => {
+  const s = setup()
+  s.video.duration = 60
+  const sizes: number[] = []
+  const request = s.hooks.request
+  s.hooks.request = async (m) => {
+    if (m.type === 'recognize') sizes.push(atob(m.pcm).length / 32000)
+    return request(m)
+  }
+  const speech = new Speech(s.media, s.hooks, '')
+  speech.tick()
+  await s.frames(6)
+  expect(sizes).toEqual([6])
+  await s.frames(5)
+  expect(sizes).toEqual([6])
+  await s.frames(1)
+  expect(sizes).toEqual([6, 6])
+  speech.close()
+  s.wait.dispose()
+})
+
+test('YouTube 六秒硬切和用户自己暂停均不触发同步等待', async () => {
   const s = setup()
   const speech = new Speech(s.media, s.hooks, 'en', s.wait)
   speech.tick()
+  s.video.duration = 60
   await s.frames(6)
   expect(s.requests).toEqual(['recognize', 'translate'])
   expect(s.wait.holding).toBeFalse()
@@ -316,6 +421,40 @@ test('六秒硬切和用户自己暂停均不触发同步等待', async () => {
   speech.tick()
   await s.frames(0.1)
   expect(speech.tick().zh).toBe('')
+  speech.close()
+  s.wait.dispose()
+})
+
+test('手动跳过上一段后，正在等待的下一段即使排队超过 12 秒也会完成翻译', async () => {
+  const s = setup()
+  const held = Promise.withResolvers<void>()
+  const request = s.hooks.request
+  let first = true
+  s.hooks.request = async (msg) => {
+    if (first) {
+      first = false
+      await held.promise
+    }
+    return request(msg)
+  }
+  const speech = new Speech(s.media, s.hooks, 'en', s.wait)
+  speech.tick()
+  await s.frames(1)
+  await s.frames(0.7, false)
+  expect(s.wait.holding).toBeTrue()
+  await s.video.play()
+  await s.frames(1)
+  await s.frames(0.7, false)
+  s.advance(15000)
+  expect(s.wait.holding).toBeTrue()
+  expect(s.video.paused).toBeTrue()
+  held.resolve()
+  await settle()
+  expect(s.requests).toEqual(['recognize', 'recognize', 'translate'])
+  expect(speech.tick().zh).toBe('你好')
+  s.advance(1100)
+  speech.tick()
+  expect(s.video.paused).toBeFalse()
   speech.close()
   s.wait.dispose()
 })
@@ -530,3 +669,256 @@ for (const path of ['live', 'ahead']) {
     s.wait.dispose()
   })
 }
+
+test('连续切段不能让尚未返回的上一段失效，按顺序缓存和阅读', async () => {
+  const s = setup()
+  const first = Promise.withResolvers<void>()
+  const saved: CachedLine[] = []
+  let count = 0
+  const live = new Speech(
+    s.media,
+    {
+      ...s.hooks,
+      save: (line) => saved.push(line),
+      request: async (m: any) => {
+        if (m.type === 'recognize') {
+          if (++count === 1) await first.promise
+          return { text: count === 1 ? 'First.' : 'Second.' }
+        }
+        return { groups: [{ zh: count === 1 ? '第一句' : '第二句' }] }
+      },
+    },
+    'en',
+    s.wait,
+  )
+  live.tick()
+  await s.frames(6)
+  await s.frames(1)
+  await s.frames(0.66, false)
+  expect(s.wait.holding).toBeTrue()
+  first.resolve()
+  await settle()
+  expect(saved.map((l) => l.text)).toEqual(['First.', 'Second.'])
+  expect(live.tick().zh).toBe('第一句')
+  s.advance(1050)
+  expect(live.tick().zh).toBe('第二句')
+  s.advance(1050)
+  expect(live.tick().zh).toBe('')
+  expect(s.video.paused).toBeFalse()
+  live.close()
+  s.wait.dispose()
+})
+
+test('实时语音先读正常句，再等可疑句校对，暂停时不会耗尽阅读时长', async () => {
+  const s = setup()
+  let pending: CachedLine | undefined
+  const speech = new Speech(
+    s.media,
+    {
+      ...s.hooks,
+      request: async (m: any) =>
+        m.type === 'recognize'
+          ? { text: 'Ready. Never commit.' }
+          : { groups: [{ zh: '就绪。' }, { zh: '提交。' }] },
+      check: (lines) => {
+        pending = lines[1]
+      },
+      pending: (l) => l === pending,
+    },
+    'en',
+    s.wait,
+  )
+  speech.tick()
+  await s.frames(1)
+  await s.frames(0.7, false)
+  expect(speech.tick().zh).toBe('就绪。')
+  expect(s.stages.at(-1)).toBe('ready')
+  s.advance(1100)
+  expect(speech.tick().subject).toBe(pending!)
+  expect(s.stages.at(-1)).toBe('review')
+  s.advance(12000)
+  expect(speech.tick().subject).toBe(pending!)
+  expect(s.video.paused).toBeTrue()
+  pending!.zh = '不要提交。'
+  pending = undefined
+  expect(speech.tick().zh).toBe('不要提交。')
+  expect(s.stages.at(-1)).toBe('ready')
+  s.advance(1100)
+  speech.tick()
+  expect(s.video.paused).toBeFalse()
+  speech.close()
+  s.wait.dispose()
+})
+
+test('段内较短停顿按照实际发声位置换句，倍速回放保留时间', () => {
+  // The second phrase starts at 4s, not the 3s midpoint of two equal strings.
+  const pcm = new Int16Array(6 * 16000).fill(2000)
+  pcm.fill(0, 3840 * 16, 4000 * 16)
+  for (const rate of [1, 2]) {
+    const cues = speechCues({ start: 10, end: 10 + 6 * rate, text: 'Open it. Save it.' }, pcm)
+    const boundary = 10 + 4 * rate
+    expect(cues[0].end).toBeCloseTo(boundary, 6)
+    const timeline = new AudioTimeline(cues.map((c, i) => ({ ...c, zh: i ? '保存。' : '打开。' })))
+    expect(timeline.at(boundary - 0.01)?.zh).toBe('打开。')
+    expect(timeline.at(boundary + 0.01)?.zh).toBe('保存。')
+  }
+})
+test('第 12 秒预读耗尽转实时，持续讲话时 6 秒后即提交，未读完的字幕不被预读取代', async () => {
+  const s = setup()
+  const modes: boolean[] = []
+  const at: number[] = []
+  s.video.currentTime = 12
+  s.video.duration = 90
+  const ahead = new Ahead(
+    s.media,
+    {
+      ...s.hooks,
+      request: async (m: any) => {
+        if (m.type === 'recognize') at.push(s.video.currentTime)
+        if (m.type === 'ahead' && at.length) return { buffer: 'AA==', start: 18 }
+        return s.hooks.request(m)
+      },
+    },
+    'en',
+    s.wait,
+    (live) => modes.push(live),
+  )
+  ahead.tick()
+  await settle()
+  s.advance(1650)
+  ahead.tick()
+  await settle()
+  expect(modes).toEqual([true])
+  ahead.tick()
+  await s.frames(5)
+  expect(at).toEqual([])
+  await s.frames(1)
+  expect(at).toEqual([18])
+  s.advance(2000)
+  expect(ahead.tick().zh).toBe('你好')
+  await settle()
+  expect(modes).toEqual([true])
+  s.advance(4100)
+  ahead.tick()
+  await settle()
+  expect(modes).toEqual([true, false])
+  ahead.close()
+  s.wait.dispose()
+})
+
+test('B 站 6 秒同步等待手动跳过后，下一段仍能独立暂停和恢复', async () => {
+  const s = setup()
+  const live = new Speech(s.media, { ...s.hooks, pauseAtLimit: true }, 'en', s.wait)
+  live.tick()
+  await s.frames(6)
+  expect(s.video.paused).toBeTrue()
+  await s.video.play()
+  expect(live.tick().zh).toBe('')
+  await s.frames(6)
+  expect(s.video.paused).toBeTrue()
+  expect(live.tick().zh).toBe('你好')
+  s.advance(1100)
+  live.tick()
+  expect(s.video.paused).toBeFalse()
+  expect(s.requests).toEqual(['recognize', 'translate', 'recognize', 'translate'])
+  live.close()
+  s.wait.dispose()
+})
+
+test('B 站起播等待跨越首句缓存和中间缺口，仅补识别两秒', async () => {
+  const s = setup()
+  s.video.currentTime = 20
+  s.video.playbackRate = 2
+  s.video.duration = 40
+  s.wait.begin('startup', 'source')
+  const sizes: number[] = []
+  const cached = new AudioTimeline(
+    [20, 24].map((start) => ({ start, end: start + 2, text: 'Old', zh: '已有' })),
+  )
+  const hold = Promise.withResolvers<void>()
+  const ahead = new Ahead(
+    s.media,
+    {
+      ...s.hooks,
+      cached,
+      startupSeconds: 6,
+      request: async (m: any) => {
+        if (m.type === 'ahead') return { start: 20, buffer: 'AA==' }
+        if (m.type === 'recognize') sizes.push(atob(m.pcm).length / 32000)
+        if (m.type === 'translate') await hold.promise
+        return s.hooks.request(m)
+      },
+    },
+    'en',
+    s.wait,
+    () => {},
+  )
+  for (let i = 0; i < 4; i++) {
+    ahead.tick()
+    await settle()
+  }
+  expect(sizes).toEqual([2])
+  expect(s.wait.holding).toBeTrue()
+  s.advance(4500)
+  ahead.tick()
+  expect(s.video.paused).toBeTrue()
+  hold.resolve()
+  await settle()
+  ahead.tick()
+  expect(s.video.paused).toBeFalse()
+  s.video.currentTime = 22
+  expect(ahead.tick().zh).toBe('你好')
+  ahead.close()
+  s.wait.dispose()
+})
+
+for (const duration of [3, 24])
+  test('B 站缓存前三秒静音，片尾立即放行或等待缓冲后播放 ' + duration, async () => {
+    const s = setup()
+    s.video.duration = duration
+    s.wait.begin('startup', 'source')
+    const cached = new AudioTimeline([{ start: 0, end: 3, text: '', zh: '' }])
+    const a = new Ahead(s.media, { ...s.hooks, cached, startupSeconds: 6 }, 'en', s.wait, () => {})
+    a.tick()
+    await settle()
+    expect(s.video.paused).toBe(duration > 3)
+    if (duration > 3) {
+      s.advance(2000)
+      a.tick()
+      await settle()
+      a.tick()
+      expect(s.video.paused).toBeFalse()
+      s.video.currentTime = 3
+      s.advance(1100)
+      a.tick()
+      await settle()
+      expect(s.video.paused).toBeFalse()
+    }
+    expect(s.requests.includes('recognize')).toBeFalse()
+    a.close()
+    s.wait.dispose()
+  })
+
+test('B 站有原文的缓存先补译，起播期间不重传音频', () => {
+  const s = setup()
+  s.video.duration = 6
+  s.wait.begin('startup', 'source')
+  const cached = new AudioTimeline([{ start: 0, end: 6, text: 'Hi', zh: '', originalOnly: true }])
+  const supplement = mock(() => {})
+  const a = new Ahead(
+    s.media,
+    { ...s.hooks, cached, startupSeconds: 6, supplement },
+    'en',
+    s.wait,
+    () => {},
+  )
+  a.tick()
+  expect(s.video.paused).toBeTrue()
+  expect(supplement).toHaveBeenCalledTimes(1)
+  Object.assign(cached.lines[0], { zh: '你好', originalOnly: false })
+  a.tick()
+  expect(s.video.paused).toBeFalse()
+  expect(s.requests).toEqual([])
+  a.close()
+  s.wait.dispose()
+})

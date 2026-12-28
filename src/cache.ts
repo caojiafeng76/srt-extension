@@ -1,17 +1,33 @@
-import { locate, makeBatch, rangeBatch, type Batch, type Cue, type Group } from './core'
+import {
+  joinText,
+  barriers,
+  locate,
+  makeBatch,
+  rangeBatch,
+  type Batch,
+  type Cue,
+  type Group,
+} from './core'
+import { cachedTranslations, splitCue } from './sentences'
 
 export const lifetime = 7 * 24 * 60 * 60 * 1000
 export interface CachedLine extends Cue {
+  terms?: import('./context').Term[]
+  replace?: boolean
+  // Single-sentence revisions within a legacy multi-sentence record.
+  revisions?: (Cue & { zh: string; terms?: import('./context').Term[] })[]
+  originalOnly?: boolean
+  upgrade?: boolean
   zh: string
   // Caption groups must still match every source cue, including internal boundaries.
   cues?: Cue[]
 }
 export type StoredLine = CachedLine & { expires: number }
 
-function matches(cues: Cue[], first: number, line: CachedLine) {
+function matches(cues: Cue[], first: number, savedCues: Cue[]) {
   return (
-    !!line.cues?.length &&
-    line.cues.every((saved, i) => {
+    !!savedCues.length &&
+    savedCues.every((saved, i) => {
       const current = cues[first + i]
       return (
         current &&
@@ -32,10 +48,34 @@ export function restore(cues: Cue[], lang: string, saved: CachedLine[]) {
   const batches: Batch[] = []
   for (let i = 0; i < cues.length; i++) {
     const line = lookup.get(cues[i].start)
-    if (!line?.cues || !matches(cues, i, line)) continue
-    const group = { first: i, last: i + line.cues.length - 1, zh: line.zh }
-    for (let row = i; row <= group.last; row++) results.set(row, group)
-    i = group.last
+    if (!line?.cues) continue
+    const saved = line.cues.flatMap((cue) => splitCue(cue))
+    if (!matches(cues, i, saved)) continue
+    const end = i + saved.length
+    const cuts = [i, ...barriers(rangeBatch(cues, i, end, lang).rows), end]
+    const originals = cuts.slice(1).map((until, k) =>
+      cues
+        .slice(cuts[k], until)
+        .map((c) => c.text)
+        .join(' '),
+    )
+    const translations = cachedTranslations(line.zh, originals)
+    // Do not restore an indivisible translation across a new sentence boundary.
+    if (translations.length !== originals.length) continue
+    for (const [k, zh] of translations.entries()) {
+      const first = cuts[k],
+        last = cuts[k + 1] - 1
+      const revision = line.revisions?.find(
+        (r) =>
+          r.start === cues[first].start &&
+          r.end === cues[last].end &&
+          r.text === cues.slice(first, last + 1).reduce((s, c) => joinText(s, c.text), ''),
+      )
+      const terms = revision?.terms ?? line.terms
+      const group = { first, last, zh: revision?.zh ?? zh, ...(terms ? { terms } : {}) }
+      for (let row = first; row <= last; row++) results.set(row, group)
+    }
+    i = end - 1
   }
   let i = 0
   while (i < cues.length) {
@@ -71,7 +111,24 @@ export class AudioTimeline {
       else this.coverage.push({ start: line.start, end: line.end })
       // Simultaneous tabs may return overlapping speech. Keep end times
       // monotonic so binary search can still find the outer utterance.
-      if (line.zh && line.end > (this.lines.at(-1)?.end ?? 0)) this.lines.push(line)
+      if (!line.zh && !(line.originalOnly && line.text)) continue
+      const parts = line.zh ? splitCue(line) : [line]
+      const translations = cachedTranslations(
+        line.zh,
+        parts.map((p) => p.text),
+      )
+      const visible =
+        translations.length === 1
+          ? [line]
+          : parts.map((part, i) => {
+              const revision = line.revisions?.find(
+                (r) => r.start === part.start && r.end === part.end && r.text === part.text,
+              )
+              return revision ?? { ...part, zh: translations[i] }
+            })
+      for (const part of visible) {
+        if (part.end > (this.lines.at(-1)?.end ?? 0)) this.lines.push(part)
+      }
     }
   }
   at(time: number) {

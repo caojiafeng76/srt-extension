@@ -1,5 +1,10 @@
 export const sampleRate = 16000
-const maxSamples = sampleRate * 6
+// A buffered media block can contain several recognition requests.
+export const maxBufferSeconds = 30
+export const maxSegmentSeconds = 6
+const maxSamples = sampleRate * maxSegmentSeconds
+// Mono 16-bit PCM encoded as base64.
+export const encodedAudioLimit = 4 * Math.ceil((maxSamples * 2) / 3)
 
 // Downmix and resample each short decoded frame, independent of the speaker output volume.
 export function mono16(planes: Float32Array[], hz: number) {
@@ -16,9 +21,30 @@ export function mono16(planes: Float32Array[], hz: number) {
   return out
 }
 
+function hasVoice(frame: Int16Array) {
+  let energy = 0
+  for (const sample of frame) energy += sample * sample
+  return energy > frame.length * 100 * 100
+}
+
+// A short pause inside a request can anchor a sentence without another API call.
+// Ignore lead-in and trailing silence. Return sample positions, not wall time.
+export function speechResumptions(pcm: Int16Array) {
+  const step = sampleRate / 100
+  const starts: number[] = []
+  let lastVoice = -1
+  for (let at = 0; at < pcm.length; at += step) {
+    if (!hasVoice(pcm.subarray(at, at + step))) continue
+    if (lastVoice >= 0 && at - lastVoice >= sampleRate * 0.12) starts.push(at)
+    lastVoice = at + step
+  }
+  return starts
+}
+
 // Keep a short lead-in so low-energy consonants are not clipped. Bound audio held in memory.
 export class Segmenter {
   private pcm = new Int16Array(maxSamples)
+  private continuation = false
   private used = 0
   private speech = 0
   private quiet = 0
@@ -26,13 +52,14 @@ export class Segmenter {
   get voiced() {
     return this.speech > 0
   }
-  // A full buffer can end in the middle of a word. Only a detected gap
-  // after speech is a safe opportunity to pause playback.
-  push(frame: Int16Array): { pcm: Int16Array; reason: 'limit' | 'silence' } | undefined {
-    let energy = 0
-    for (const sample of frame) energy += sample * sample
-    const voiced = energy > frame.length * 100 * 100
+  // A full buffer can end in the middle of a word. Let the player
+  // distinguish that boundary from a detected pause.
+  push(
+    frame: Int16Array,
+  ): { pcm: Int16Array; reason: 'limit' | 'silence'; remainder: number } | undefined {
+    const voiced = hasVoice(frame)
     if (!this.used && !voiced) {
+      this.continuation = false
       const buffer = new Int16Array(this.lead.length + frame.length)
       buffer.set(this.lead)
       buffer.set(frame, this.lead.length)
@@ -52,19 +79,24 @@ export class Segmenter {
       this.quiet = 0
     } else this.quiet += n
     if (this.used === maxSamples) {
+      // A word split by the cap may finish in a fragment shorter than the noise gate.
       const part = this.flush()
+      this.continuation = voiced
       if (n < frame.length) this.push(frame.subarray(n))
-      if (part) return { pcm: part, reason: 'limit' }
+      if (part) return { pcm: part, reason: 'limit', remainder: frame.length - n }
       return
     }
-    const pause = this.used >= sampleRate * 2.4 ? 0.28 : 0.65
+    const pause = this.used >= sampleRate * 2.4 ? 0.2 : 0.65
     if (this.quiet >= sampleRate * pause) {
       const part = this.flush()
-      if (part) return { pcm: part, reason: 'silence' }
+      if (part) return { pcm: part, reason: 'silence', remainder: 0 }
     }
   }
   flush() {
-    const part = this.speech >= sampleRate * 0.16 ? this.pcm.slice(0, this.used) : undefined
+    const minSpeech = this.continuation ? 1 : sampleRate * 0.16
+    const part =
+      this.speech >= minSpeech && this.used >= 160 ? this.pcm.slice(0, this.used) : undefined
+    this.continuation = false
     this.pcm.fill(0, 0, this.used)
     this.speech = this.quiet = this.used = 0
     this.lead = new Int16Array(0)
@@ -81,7 +113,7 @@ export function encodePCM(pcm: Int16Array) {
 }
 
 export function wave(encoded: string) {
-  if (typeof encoded !== 'string' || !encoded.length || encoded.length > (maxSamples * 8) / 3)
+  if (typeof encoded !== 'string' || !encoded.length || encoded.length > encodedAudioLimit)
     throw Error('audio')
   const raw = atob(encoded)
   if (raw.length % 2 || raw.length < 320 || raw.length > maxSamples * 2) throw Error('audio')

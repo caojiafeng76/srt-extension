@@ -10,7 +10,7 @@
     <header>
       <img width="32" height="32" src="32.png" alt="" />
       <h1>双幕</h1>
-      <span>YouTube 字幕翻译</span
+      <span>YouTube · B 站字幕</span
       ><label class="switch">自动翻译<input type="checkbox" id="auto" checked /></label>
     </header>
     <main>
@@ -149,11 +149,14 @@
         </div>
       </div>
       <section>
+        <label class="speech-switch">启用 B 站普通视频<input id="bili" type="checkbox" /></label>
+        <small id="biliHint">首次开启需授权。无原文或仅有中文字幕时会上传音频，语种不明时会试识别一次，可能计费。</small>
+        <label class="speech-switch" id="avoidRow" hidden>本片硬字幕避让 · 仅原文上移，暂停翻译<input id="avoid" type="checkbox" /></label>
         <label class="speech-switch"
-          >等待字幕同步（每次最多 6 秒）<input id="sync" type="checkbox" checked
+          >等待字幕同步（点击播放可跳过）<input id="sync" type="checkbox" checked
         /></label>
         <label class="speech-switch"
-          >无字幕时自动识别语音<input id="asr" type="checkbox" checked
+          >缺少原字幕时自动识别语音<input id="asr" type="checkbox" checked
         /></label>
         <div class="context-row">
           <label for="context">上下文感知</label>
@@ -167,6 +170,15 @@
           <input id="context" type="checkbox" aria-describedby="contextHint" checked />
         </div>
         <small id="contextHint">将标题和部分字幕或转写发给服务商，可能额外计费。</small>
+        <div id="tutorialPanel" hidden>
+          <div class="bar">
+            <label for="tutorial">技术教程模式</label><small id="tutorialState"></small>
+            <select id="tutorial"><option value="auto">自动</option><option value="on">开启</option><option value="off">关闭</option></select>
+          </div>
+          <small>首次显示中英术语，可疑句由 AI 校对，可能额外计费。</small>
+          <div class="bar sentence"><span id="preview"></span><button type="button" id="retranslate" disabled>重译当前句</button></div>
+          <small role="status" id="translationResult"></small>
+        </div>
         <div id="vision">
           <div class="bar"><b>AI 画面理解</b><span id="visionModel"></span><button id="visionAction" disabled>开启</button></div>
           <small id="visionState" role="status"></small>
@@ -180,12 +192,12 @@
           </div>
           <div id="visionConsent" hidden>
             <p>双幕会把部分视频画面和相关字幕或语音转写发送给 <strong id="visionRecipient"></strong>，用于理解场景和校对字幕。画面可能包含私人信息，分析会额外计费。</p>
-            <p>记住授权后，其他视频和标签页也可向这家服务商发图。可随时关闭。</p>
+            <p>记住授权后，本站的其他视频和标签页也可向这家服务商发图。可随时关闭。</p>
             <div class="bar"><button id="visionOnce">仅当前视频</button><button id="visionRemember">记住服务商授权</button><button id="visionCancel">取消</button></div>
           </div>
         </div>
         <div class="now">
-          <i></i><b id="status">打开 YouTube 视频即可使用</b><button id="toggle" hidden>关闭</button>
+          <i></i><b id="status">打开 YouTube 或已启用的 B 站普通视频</b><button id="toggle" hidden>关闭</button>
         </div>
         <label id="trackRow" hidden>原字幕<select id="track"></select></label>
         <small id="details"></small>
@@ -220,7 +232,7 @@
             required
           /><button id="save">保存</button>
         </div>
-        <p>密钥在本机未加密保存。启用后，字幕与上下文发往 <span id="destination">DeepSeek</span>，按用量计费。无字幕时默认分段上传视频音频，另按时长计费，可在上方关闭。</p>
+        <p>密钥在本机未加密保存。启用后，字幕与上下文发往 <span id="destination">DeepSeek</span>，按用量计费。缺少原字幕时默认分段上传视频音频，另按时长计费，可在上方关闭。</p>
       </form>
       <div class="cache bar">
         <span>字幕缓存 · 本地保留 7 天</span>

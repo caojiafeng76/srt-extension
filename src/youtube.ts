@@ -124,8 +124,15 @@ export async function youtube(id: string, trackId: string) {
     const item = marker?.item?.timelineItemViewModel?.contentItems?.find(
       (v: any) => v.transcriptSegmentViewModel,
     )?.transcriptSegmentViewModel
-    if (endpoint?.videoId === id && item?.simpleText && endpoint.startTimeSeconds != null)
-      lines.push({ text: item.simpleText, start: Number(endpoint.startTimeSeconds), end: 0 })
+    if (endpoint?.videoId !== id || !item?.simpleText) return
+    // The watch link can be rounded to seconds. Prefer the transcript's media clock.
+    const startMs = Number(item.startMs ?? NaN)
+    const start =
+      Number.isFinite(startMs) && startMs >= 0
+        ? startMs / 1000
+        : Number(endpoint.startTimeSeconds ?? NaN)
+    if (Number.isFinite(start) && start >= 0)
+      lines.push({ text: item.simpleText, start, end: Number(item.endMs ?? 0) / 1000 })
   }
   try {
     const command = section?.data?.primaryButton?.buttonRenderer?.command

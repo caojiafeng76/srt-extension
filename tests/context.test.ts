@@ -176,6 +176,26 @@ for (const model of [deepseek, luna, sol] as const)
       ])
   })
 
+test('同次识别的多句不能合并，术语纠正映射到对应句子的局部位置', async () => {
+  const content = JSON.stringify({
+    groups: [
+      { first: 0, last: 0, zh: '打开项目。' },
+      { first: 1, last: 1, zh: '使用 PyTorch。' },
+    ],
+    corrections: [{ from: 'pie torch', to: 'PyTorch' }],
+  })
+  const api = spyOn(globalThis, 'fetch').mockResolvedValue(
+    Response.json({ choices: [{ finish_reason: 'stop', message: { content } }] }),
+  )
+  const batch = makeBatch([line(0, 'Open the project'), line(1, 'Use pie torch.')], 0, 'en')
+  const result = await translate(batch, 'k', signal, [], deepseek, hints, true)
+  expect(result[0].edits).toBeUndefined()
+  expect(applyNameEdits(batch.rows[1].text, result[1].edits)).toBe('Use PyTorch.')
+  expect(api).toHaveBeenCalledTimes(1)
+  const body = JSON.parse(String(api.mock.calls[0][1]?.body))
+  expect(JSON.parse(body.messages[1].content).cutBefore).toEqual([1])
+})
+
 test('摘要超时、限流、空响应或格式异常时不重试，后续时段能恢复', async () => {
   const response = (content: string) => Response.json({ choices: [{ message: { content } }] })
   const api = spyOn(globalThis, 'fetch')

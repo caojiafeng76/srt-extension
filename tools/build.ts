@@ -10,7 +10,13 @@ for (const width of [16, 32, 48, 128])
     new Resvg(logo, { fitTo: { mode: 'width', value: width } }).render().asPng(),
   )
 const result = await Bun.build({
-  entrypoints: ['src/background.ts', 'src/player.ts', 'src/popup.ts', 'src/preload.ts'],
+  entrypoints: [
+    'src/background.ts',
+    'src/player.ts',
+    'src/popup.ts',
+    'src/preload.ts',
+    'src/biliPreload.ts',
+  ],
   outdir: 'dist',
   format: 'iife',
   target: 'browser',

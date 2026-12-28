@@ -63,6 +63,14 @@ mock="""() => {
     }
     await new Promise(r=>setTimeout(r,self.delay??150))
     const result={groups}
+    if(rows[0]?.text.includes('closure')){
+      result.terms=[{source:'closure',target:'闭包'}]
+      const manual=(openai?b.instructions:b.messages[0].content).includes('重新翻译这一句')
+      for(const [i,g] of groups.entries()){
+        g.zh=rows[i].text.startsWith('A closure')?'闭包捕获变量。':
+          rows[i].draft?'不要把闭包中的 count 设为 0。':manual?'闭包会保留 count。':'把闭包中的 count 设为 0。'
+      }
+    }
     if(self.termTest && input.context?.terms.some(t=>t.source==='PyTorch') && rows[0].text==='We use pie torch.'){
       result.corrections=[{from:'pie torch',to:'PyTorch'}]
       groups[0].zh='我们用 PyTorch。'
@@ -93,8 +101,8 @@ with sync_playwright() as p:
     tab.bring_to_front()
     tab.on("pageerror",lambda e: print('extension error',str(e)[:140]) if 'chrome-extension://' in str(e.stack) else None)
     # Read the actual extension IDB from its own origin.
-    def saved():
-        return popup.evaluate("""async()=>{const db=await new Promise(resolve=>{
+    def saved(surface=None):
+        return (surface or popup).evaluate("""async()=>{const db=await new Promise(resolve=>{
             const req=indexedDB.open('shuangmu-subtitles'); req.onsuccess=()=>resolve(req.result)})
             return new Promise(resolve=>{
               const req=db.transaction('lines').objectStore('lines').getAll()
@@ -164,7 +172,7 @@ with sync_playwright() as p:
         movie.getPlayerResponse=()=>{
           const id=new URL(location.href).searchParams.get("v")
           const lang=id==="YYYYYYYYYYY"?"zh":"en"
-          return {playabilityStatus:{status:'OK'},videoDetails:{videoId:id,title:'PyTorch Tutorial',isLive:id==="LLLLLLLLLLL"},captions:{playerCaptionsTracklistRenderer:{captionTracks:id==="NNNNNNNNNNN"&&!window.lateCC?[]:[{baseUrl:location.origin+"/api/timedtext?v="+id,languageCode:lang,kind:"asr",vssId:'a.'+lang}]}}}
+          return {playabilityStatus:{status:'OK'},videoDetails:{videoId:id,title:id==='TTTTTTTTTTT'?'JavaScript closures':'Sample Lesson',isLive:id==="LLLLLLLLLLL"},captions:{playerCaptionsTracklistRenderer:{captionTracks:id==="NNNNNNNNNNN"&&!window.lateCC?[]:[{baseUrl:location.origin+"/api/timedtext?v="+id,languageCode:lang,kind:"asr",vssId:'a.'+lang}]}}}
         }
         const id=movie.getPlayerResponse().videoDetails.videoId
         if(id==='NNNNNNNNNNN'||id.startsWith('SSSSSSSSSS')){
@@ -223,7 +231,7 @@ with sync_playwright() as p:
         assert popup.locator('#context').is_checked() and popup.input_value('#contextMinutes')=='3'
         sw.evaluate('self.holdSummary=true')
         assert load(sample)=='ready'
-        assert sw.evaluate('self.translations[0].context.title')=='PyTorch Tutorial'
+        assert sw.evaluate('self.translations[0].context.title')=='Sample Lesson'
         tab.wait_for_timeout(200)
         assert sw.evaluate('self.summaries.length')==1
         sw.evaluate('self.releaseSummary()')
@@ -400,18 +408,26 @@ with sync_playwright() as p:
             if variant=='3':
                 tab.evaluate('video.play()')
                 tab.wait_for_timeout(180)
+                assert not tab.locator('.sm-progress').is_visible()
                 tab.evaluate('video.pause()')
                 assert wait_status()=='ready'
                 assert tab.evaluate('video.paused')
                 continue
+            if variant=='2':
+                tab.wait_for_timeout(6400)
+                assert tab.evaluate('video.paused') and info()['status']=='syncing'
+                panel=tab.locator('.sm-progress')
+                assert panel.is_visible() and '67%' in panel.inner_text()
+                assert '点击播放可跳过等待' in panel.inner_text()
             for _ in range(160):
                 if tab.evaluate('video.dataset.wait'):break
                 tab.wait_for_timeout(50)
             held=float(tab.evaluate('video.dataset.wait'))
             print('startup wait ms',held,flush=True)
-            assert (700<held<3000 if variant=='1' else 5800<held<7200)
+            assert (700<held<3000 if variant=='1' else 7500<held)
             assert not tab.evaluate('video.paused')
-            if variant=='1':assert zh.text_content()=='我很期待见到你。'
+            assert not tab.locator('.sm-progress').is_visible()
+            assert zh.text_content()=='我很期待见到你。'
         # Independent pre-read timing test needs a cold audio cache.
         clear_cache('NNNNNNNNNNN')
         sw.evaluate('self.delay=100;self.asrDelay=3000')
@@ -549,7 +565,7 @@ with sync_playwright() as p:
         popup.locator('#asr').check()
         assert wait_status()=='speaking'
         assert sw.evaluate('self.lastModel')=='gpt-6-luna'
-        assert 'PyTorch Tutorial' in sw.evaluate('self.hints[0].prompt')
+        assert 'Sample Lesson' in sw.evaluate('self.hints[0].prompt')
         before=sw.evaluate('[self.calls,self.asrCalls,self.summaries.length]')
         # Recognition was switched on mid-video. Replay the actual saved
         # interval, excluding audio played before the user enabled it.
@@ -743,8 +759,95 @@ with sync_playwright() as p:
         sw.evaluate("chrome.storage.local.remove(['context','contextMinutes','contextNotified'])")
         assert load('UUUUUUUUUUU')=='ready'
         tab.wait_for_timeout(350)
-        assert sw.evaluate("self.summaries.length===1 && self.translations.at(-1).context.title==='PyTorch Tutorial'")
+        assert sw.evaluate("self.summaries.length===1 && self.translations.at(-1).context.title==='Sample Lesson'")
         assert tab.locator('.sm-layer aside',has_text='上下文感知已开启').is_visible()
         print('Upgrade and context correction OK',flush=True)
+        # Two full sentences in one YouTube event, plus one at a word timestamp.
+        sentences={"events":[{"tStartMs":10000,"dDurationMs":9000,
+            "segs":[{"utf8":"Open the file. Save the file."},{"utf8":" Run it!","tOffsetMs":6000}]}]}
+        ctx.route('https://www.youtube.com/api/timedtext?v=JJJJJJJJJJJ*',lambda r:r.fulfill(json=sentences))
+        initial=sw.evaluate('self.calls')
+        assert load('JJJJJJJJJJJ')=='ready'
+        assert sw.evaluate('self.translations.at(-1).cutBefore')==[1,2]
+        for index,(at,text) in enumerate([(10.5,"Open the file."),(13.5,"Save the file."),(16.1,"Run it!")]):
+            jump(at)
+            assert tab.locator('.sm-layer .orig').text_content()==text
+            assert tab.locator('.sm-layer .zh').text_content()=='模拟翻译 '+str(index)
+        assert load('JJJJJJJJJJJ')=='ready'
+        jump(13.5)
+        assert tab.locator('.sm-layer .orig').text_content()=="Save the file."
+        assert sw.evaluate('self.calls')==initial+1
+        print('YouTube single sentence display and replay OK',flush=True)
+        # Missing duration must not erase the word timestamp at +8 seconds.
+        timed={"events":[{"tStartMs":10000,"segs":[{"utf8":"Open it."},
+                        {"utf8":" Save it.","tOffsetMs":8000}]},
+                         {"tStartMs":22000,"dDurationMs":2000,"segs":[{"utf8":"Next."}]}]}
+        ctx.route('https://www.youtube.com/api/timedtext?v=KKKKKKKKKKK*',lambda r:r.fulfill(json=timed))
+        initial=sw.evaluate('self.calls')
+        for _ in range(2):
+            assert load('KKKKKKKKKKK')=='ready'
+            # Seeking cancels unfinished prefetch. Wait for both batches to be saved.
+            for attempt in range(40):
+                starts=[r['start'] for r in saved(sw) if r['video']=='KKKKKKKKKKK']
+                if starts==[10,18,22]:break
+                tab.wait_for_timeout(100)
+            assert starts==[10,18,22],starts
+            for at,text,index in [(17.99,'Open it.',0),(18,'Save it.',1),(21.9,'Save it.',1),(22,'Next.',2)]:
+                jump(at)
+                assert tab.locator('.sm-layer .orig').text_content()==text
+                assert tab.locator('.sm-layer .zh').text_content()=='模拟翻译 '+str(index)
+            # The first 12 seconds and the following cue belong to two batches.
+            assert sw.evaluate('self.calls')==initial+2
+        print('Missing duration, timed word and replay OK',flush=True)
+        technical={"events":[{"tStartMs":10000,"dDurationMs":2500,"segs":[{"utf8":"A closure captures a variable."}]},
+                           {"tStartMs":12500,"dDurationMs":2500,"segs":[{"utf8":"Don't set count to 0 in the closure."}]}]}
+        ctx.route('https://www.youtube.com/api/timedtext?v=TTTTTTTTTTT*',lambda r:r.fulfill(json=technical))
+        tab.bring_to_front()
+        initial=sw.evaluate('self.calls')
+        assert load('TTTTTTTTTTT')=='ready'
+        tab.wait_for_timeout(650)
+        assert info()['technical']
+        assert tab.locator('.sm-layer .zh').text_content()=='闭包（closure）捕获变量（variable）。'
+        assert sw.evaluate('self.calls')==initial+2
+        assert sw.evaluate('self.translations.at(-1).rows.map(r=>r.draft)')==['把闭包中的 count 设为 0。']
+        old=info()['sentence']
+        jump(13)
+        assert tab.locator('.sm-layer .zh').text_content()=='不要把闭包中的 count 设为 0。'
+        def send_sentence(sentence):
+            return sw.evaluate("""async sentence=>{const [t]=await chrome.tabs.query({url:'https://www.youtube.com/*'})
+             return chrome.tabs.sendMessage(t.id,{type:'retranslate',sentence,id:'TTTTTTTTTTT'})}""", sentence)
+        assert send_sentence(old)['result']=='changed'
+        assert sw.evaluate('self.calls')==initial+2
+        expiry=next(l['expires'] for l in saved(sw) if l['video']=='TTTTTTTTTTT' and l['start']==12.5)
+        action=ctx.new_page()
+        target_id=sw.evaluate("async()=>(await chrome.tabs.query({url:'https://www.youtube.com/*'}))[0].id")
+        action.add_init_script("if(location.protocol==='chrome-extension:')chrome.tabs.query=async()=>[{id:"+str(target_id)+"}]")
+        action.goto(sw.url.replace('background.js','popup.html'))
+        tab.bring_to_front()
+        action.locator('#tutorialState',has_text='已识别为教程').wait_for(timeout=5000)
+        assert action.locator('#preview').inner_text()=="Don't set count to 0 in the closure."
+        action.select_option('#tutorial','off')
+        action.locator('#tutorial').evaluate('el=>el.blur()')
+        tab.wait_for_timeout(300)
+        assert not info()['technical']
+        action.select_option('#tutorial','on')
+        tab.wait_for_timeout(300)
+        assert info()['technical'] and sw.evaluate('self.calls')==initial+2
+        action.locator('#retranslate:enabled').evaluate("el=>el.click()")
+        action.locator('#translationResult',has_text='已更新').wait_for(timeout=6000)
+        action.locator('body').screenshot(path=str(root/'.work/tutorial-popup.png'))
+        action.close()
+        tab.wait_for_timeout(300)
+        assert tab.locator('.sm-layer .zh').text_content()=='闭包会保留 count。'
+        assert sw.evaluate('self.calls')==initial+3
+        assert next(l['expires'] for l in saved(sw) if l['video']=='TTTTTTTTTTT' and l['start']==12.5)==expiry
+        jump(10.5)
+        assert tab.locator('.sm-layer .zh').text_content()=='闭包捕获变量。'
+        assert load('TTTTTTTTTTT')=='ready'
+        assert tab.locator('.sm-layer .zh').text_content()=='闭包（closure）捕获变量（variable）。'
+        jump(13)
+        assert tab.locator('.sm-layer .zh').text_content()=='闭包会保留 count。'
+        assert sw.evaluate('self.calls')==initial+3
+        print('Technical captions, selective review, retranslation and cached replay OK', flush=True)
     ctx.close()
 profile.cleanup()

@@ -1,12 +1,12 @@
 {
   "manifest_version": 3,
-  "name": "双幕 · YouTube 字幕翻译",
+  "name": "双幕 · YouTube 与 B 站字幕翻译",
   "version": "0.8.0",
   "minimum_chrome_version": "120",
-  "description": "使用自己的 DeepSeek 或 OpenAI 密钥翻译 YouTube 字幕。无字幕时可自动分段识别视频音频，生成双语字幕。",
+  "description": "使用自己的 DeepSeek 或 OpenAI 密钥翻译 YouTube 和 B 站普通视频字幕，支持语音识别和双语显示。",
   "permissions": ["storage", "scripting"],
   "host_permissions": ["https://www.youtube.com/*", "https://api.deepseek.com/*"],
-  "optional_host_permissions": ["https://api.openai.com/*"],
+  "optional_host_permissions": ["https://api.openai.com/*", "https://www.bilibili.com/*"],
   "background": { "service_worker": "background.js" },
   "content_scripts": [
     {

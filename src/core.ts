@@ -1,3 +1,5 @@
+import { crowded, sentenceEnd, sentences, splitCue, wordBreak } from './sentences'
+
 export interface Track {
   id: string
   lang: string
@@ -12,7 +14,13 @@ export interface Cue {
 }
 export type Mode = 'zh' | 'original' | 'only'
 export type NameEdit = { start: number; end: number; to: string }
-export type Group = { first: number; last: number; zh: string; edits?: NameEdit[] }
+export type Group = {
+  first: number
+  last: number
+  zh: string
+  terms?: import('./context').Term[]
+  edits?: NameEdit[]
+}
 
 // The model can suggest substitutions, never a replacement transcript.
 export function nameEdits(text: string, changes: unknown, terms: readonly { source: string }[]) {
@@ -102,34 +110,46 @@ export function clean(raw: Cue[]): Cue[] {
     }
     out.push({ text, start: c.start, end: c.end })
   }
-  return out.map((c, i) => {
+  return out.flatMap((c, i) => {
     const next = out[i + 1]?.start ?? Infinity
-    const end = Number.isFinite(c.end) && c.end > c.start ? c.end : Math.min(c.start + 6, next)
-    return { ...c, end: Math.min(end, next) }
+    if (Number.isFinite(c.end) && c.end > c.start)
+      return splitCue({ ...c, end: Math.min(c.end, next) })
+    // A transcript marker can contain several screens. Bound a missing end per
+    // screen, not per marker, without extending a short answer over a long silence.
+    const screens = sentences(c.text)
+    const end = Math.min(next, c.start + 6 * screens.length)
+    return splitCue({ ...c, end }, screens)
   })
 }
 export function parseJson3(events: any[]): Cue[] {
   const raw: Cue[] = []
-  for (const e of events) {
-    const segs = e.segs ?? []
-    if (!Array.isArray(segs)) continue
-    const t = Number(e.tStartMs) / 1000,
-      end = t + Number(e.dDurationMs) / 1000
+  const timed = events.filter(
+    (e) =>
+      Array.isArray(e?.segs) &&
+      e.segs.some((s: any) => typeof s?.utf8 === 'string' && s.utf8.trim()),
+  )
+  for (const [i, e] of timed.entries()) {
+    const segs = e.segs
+    const t = Number(e.tStartMs) / 1000
+    const duration = Number(e.dDurationMs) / 1000
+    const end = Number.isFinite(duration) && duration > 0 ? t + duration : Infinity
+    // An invalid offset must not insert text into the following event.
+    const next = Number(timed[i + 1]?.tStartMs) / 1000
+    const limit = next > t ? Math.min(next, end) : end
     let start = t,
       part = ''
     for (const s of segs) {
+      if (typeof s?.utf8 !== 'string') continue
       const at = t + Number(s.tOffsetMs) / 1000
-      if (
-        part.trim() &&
-        at > start &&
-        at < end &&
-        (at - start >= 3 || /[.!?。！？]\s*$/.test(part))
-      ) {
-        raw.push({ start, end: at, text: part })
-        part = ''
-        start = at
+      if (at > start && at < limit && s.utf8.trim()) {
+        if (!part.trim()) start = at
+        else if (wordBreak(part, s.utf8, at - start)) {
+          raw.push({ start, end: at, text: part })
+          part = ''
+          start = at
+        }
       }
-      part += s.utf8 ?? ''
+      part += s.utf8
     }
     if (part.trim()) raw.push({ start, end, text: part })
   }
@@ -147,9 +167,9 @@ export function locate(cues: readonly { end: number }[], time: number) {
 }
 export function boundary(a: Cue, b: Cue) {
   return (
-    b.start - a.end >= 2 ||
+    b.start - a.end >= 0.25 - 1e-6 ||
     /^([→>]|[-–—]\s|\[[^\]]{1,32}\]|[^:：]{1,24}[:：]\s)/u.test(b.text) ||
-    /[?？]\s*$/.test(a.text)
+    sentenceEnd(a.text, b.text)
   )
 }
 export function makeBatch(cues: Cue[], i: number, lang: string, limit = 22): Batch {
@@ -160,21 +180,12 @@ export function makeBatch(cues: Cue[], i: number, lang: string, limit = 22): Bat
     if (j > i && (chars + c.text.length > 2600 || c.start - cues[i].start >= limit + 7)) break
     chars += c.text.length
     j++
-    if (
-      c.end - cues[i].start >= limit &&
-      (j === cues.length || boundary(c, cues[j]) || /[.!?。！？]$/.test(c.text))
-    )
-      break
+    if (c.end - cues[i].start >= limit && (j === cues.length || boundary(c, cues[j]))) break
   }
   // Prefer an earlier complete sentence to a hard cut inside the next one.
-  if (
-    j < cues.length &&
-    j > i + 1 &&
-    !boundary(cues[j - 1], cues[j]) &&
-    !/[.!?。！？]$/.test(cues[j - 1].text)
-  ) {
+  if (j < cues.length && j > i + 1 && !boundary(cues[j - 1], cues[j])) {
     for (let k = j - 1; k > i; k--) {
-      if (boundary(cues[k - 1], cues[k]) || /[.!?。！？]$/.test(cues[k - 1].text)) {
+      if (boundary(cues[k - 1], cues[k])) {
         j = k
         break
       }
@@ -216,7 +227,7 @@ export function deferTail(
     return
   const a = cues[last.last],
     b = cues[last.last + 1]
-  if (!b || boundary(a, b) || /[.!?。！？]$/.test(a.text)) return
+  if (!b || boundary(a, b)) return
   if (
     cues[last.last].end - cues[last.first].start > 8 ||
     next.rows.length + last.last - last.first + 1 > 24
@@ -227,19 +238,34 @@ export function deferTail(
   if (right.rows.reduce((sum, r) => sum + r.text.length, 0) > 3200) return
   return { left, right, last }
 }
+// A request may cover many screens. Enforce the boundaries again on the reply.
 export function barriers(rows: Unit[]) {
-  return rows
-    .slice(1)
-    .filter((r, k) =>
-      boundary(
-        { start: 0, end: 0, text: rows[k].text },
-        { start: r.gap / 1000, end: 0, text: r.text },
-      ),
-    )
-    .map((r) => r.id)
+  const cuts: number[] = []
+  let text = '',
+    span = 0
+  for (const [i, row] of rows.entries()) {
+    const joined = joinText(text, row.text)
+    const duration = span + row.gap + row.duration
+    if (
+      i &&
+      (duration > 5500 ||
+        crowded(joined) ||
+        boundary(
+          { start: 0, end: 0, text: rows[i - 1].text },
+          { start: row.gap / 1000, end: 0, text: row.text },
+        ))
+    ) {
+      cuts.push(row.id)
+      text = row.text
+      span = row.duration
+    } else {
+      text = joined
+      span = duration
+    }
+  }
+  return cuts
 }
-export function validGroups(data: any, rows: Unit[]): Group[] {
-  const cuts = barriers(rows)
+export function validGroups(data: any, rows: Unit[], cuts = barriers(rows)): Group[] {
   let expected = rows[0].id
   const result: Group[] = []
   if (!Array.isArray(data?.groups)) throw Error('format')
@@ -278,12 +304,14 @@ export const errors: Record<string, string> = {
   format: '这段字幕翻译失败',
   read: '字幕读取失败，点击重试',
   none: '此视频没有可用字幕',
-  listening: '无字幕，正在识别视频语音',
+  listening: '正在识别视频语音',
   syncing: '等待字幕，可点击播放跳过',
   realtime: '无法预读音频，已切回实时识别',
   recognizing: '正在识别并翻译语音…',
   speaking: '正在显示语音识别字幕',
   audio: '无法读取视频音频，请重试',
+  probe: '语种不明，请在有对白时点重试',
+  biliLogin: '字幕访问受限，请登录 B 站后重试',
   noSource: '缺少外语原字幕',
   chinese: '中文原声，已跳过',
   choose: '请在扩展中选择原字幕',

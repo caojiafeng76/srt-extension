@@ -1,5 +1,5 @@
 import { test, expect, spyOn, mock, afterEach } from 'bun:test'
-import { wave, encodePCM, mono16, Segmenter, sampleRate } from '../src/audio'
+import { wave, encodePCM, encodedAudioLimit, mono16, Segmenter, sampleRate } from '../src/audio'
 import { recognize } from '../src/asr'
 afterEach(() => mock.restore())
 const sound = new Int16Array(320).fill(6000)
@@ -22,7 +22,11 @@ test('音频传输使用 16 位 PCM WAV，拒绝空白或超长数据', async ()
   expect(header.getUint32(40, true)).toBe(sound.byteLength)
   expect(header.getInt16(44, true)).toBe(sound[0])
   expect(() => wave('')).toThrow('audio')
-  expect(() => wave('A'.repeat(256004))).toThrow('audio')
+  const full = encodePCM(new Int16Array(sampleRate * 6).fill(1000))
+  expect(full.length).toBe(encodedAudioLimit)
+  expect(wave(full).size).toBe(192044)
+  expect(() => wave(encodePCM(new Int16Array(sampleRate * 6 + 1)))).toThrow('audio')
+  expect(encodedAudioLimit).toBe(256000)
 })
 test('静音和短促噪音不上传，停顿切分并保留末尾语音', () => {
   const s = new Segmenter()
@@ -41,15 +45,15 @@ test('连续语音最长六秒，跨帧剩余样本留给下一段', () => {
   const s = new Segmenter()
   const sizes: number[] = []
   const input = new Int16Array(510).fill(200)
-  for (let i = 0; i < 400; i++) {
+  for (let i = 0; i < 1900; i++) {
     const out = s.push(input)
     if (out) {
       expect(out.reason).toBe('limit')
       sizes.push(out.pcm.length)
     }
   }
-  expect(sizes).toEqual([96000, 96000])
-  expect(s.flush()?.length).toBe(12000)
+  expect(sizes).toEqual(Array(10).fill(96000))
+  expect(s.flush()?.length).toBe(9000)
 })
 test('ASR 只发送音频，自动语种，无手工 multipart 边界', async () => {
   const api = spyOn(globalThis, 'fetch').mockResolvedValue(
@@ -86,3 +90,11 @@ for (const [status, code] of [
     ).rejects.toThrow(code)
     expect(api).toHaveBeenCalledTimes(1)
   })
+
+test('实时收音硬切后不足 160 毫秒的连续尾音不会被噪声过滤', () => {
+  const s = new Segmenter()
+  for (let i = 0; i < 299; i++) s.push(sound)
+  expect(s.push(sound)?.reason).toBe('limit')
+  for (let i = 0; i < 6; i++) s.push(sound)
+  expect(s.flush()?.length).toBe(1920)
+})

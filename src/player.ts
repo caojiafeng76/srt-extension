@@ -1,3 +1,4 @@
+import { StartupPosition } from './startup'
 import {
   choose,
   clean,
@@ -7,12 +8,15 @@ import {
   joinText,
   locate,
   deferTail,
+  rangeBatch,
   type Track,
   type Cue,
   type Mode,
   type Group,
   type Batch,
 } from './core'
+import { playbackId, biliOrigin } from './sites'
+import { LanguageProbe } from './language'
 import { AudioTimeline, restore, lifetime, type CachedLine, type StoredLine } from './cache'
 import { VideoContext } from './context'
 import { display } from './display'
@@ -21,6 +25,8 @@ import { Speech, type Hooks } from './speech'
 import { Ahead } from './ahead'
 import { Vision, type Target } from './vision/player'
 import { SubtitleWait } from './wait'
+import { Proofreader, spokenSubject, type Subject } from './proofread'
+import type { VideoHints } from './context'
 
 interface Pref {
   context: boolean
@@ -66,6 +72,8 @@ let pref: Pref = {
   asr: true,
   sync: true,
 }
+const bili = location.origin === biliOrigin
+const startup = new StartupPosition()
 function bufferSetting(enabled = pref.auto) {
   window.dispatchEvent(
     new CustomEvent('sm-ahead-setting', {
@@ -76,8 +84,7 @@ function bufferSetting(enabled = pref.auto) {
 let current: Playback | undefined
 let loaded = false
 function watchId() {
-  const u = new URL(location.href)
-  return u.pathname === '/watch' ? u.searchParams.get('v') || '' : ''
+  return playbackId(location.href)
 }
 
 class Playback {
@@ -94,7 +101,8 @@ class Playback {
   batches: Batch[] = []
   owner: number[] = []
   results = new Map<number, Group>()
-  failed = new Set<number>()
+  failed = new Map<number, string>()
+  private reportedBatch = -1
   pending = -1
   fill = true
   backoff = 0
@@ -108,6 +116,169 @@ class Playback {
   private blocked = ''
   private cacheFailed = false
   private audioTrack = ''
+  private probe = new LanguageProbe()
+  private probeTrack = ''
+  private lang = ''
+  private avoid = false
+  private filling?: CachedLine
+  private fillAttempt?: CachedLine
+  private checkAt = 0
+  private mediaSrc = ''
+  private onScreen?: Subject
+  private proof = new Proofreader(
+    (batch, action, time) =>
+      send({
+        type: 'translate',
+        [action]: true,
+        id: this.id,
+        token: this.token,
+        track: this.audio ? 'audio' : this.selected,
+        audioTrack: this.audioTrack,
+        batch,
+        technical: this.proof.tutorial.active,
+        previous: [],
+        context: this.hints(this.context.hints(time, !!this.audio)),
+      }),
+    (line, started) => this.remember([line], started),
+    () =>
+      this.valid &&
+      this.enabled &&
+      pref.keySet &&
+      !this.avoid &&
+      !this.ad &&
+      !this.video.seeking &&
+      Date.now() < this.expires,
+  )
+  private hints(context?: VideoHints): VideoHints | undefined {
+    if (!pref.context || !this.proof.tutorial.active) return context
+    const terms = this.proof.tutorial.hints
+    return {
+      ...(context ?? { title: this.title, summary: '' }),
+      terms: [...terms, ...(context?.terms ?? [])].slice(0, 16),
+    }
+  }
+  private get language() {
+    return this.audio
+      ? this.lang || this.probe.lang || 'auto'
+      : this.tracks.find((t) => t.id === this.selected)?.lang || 'auto'
+  }
+  clearEdits() {
+    this.proof.reset()
+  }
+  setTutorial(value: string) {
+    if (value === 'auto' || value === 'on' || value === 'off') this.proof.tutorial.mode = value
+    this.tick()
+  }
+  async retranslate(sentence: string) {
+    this.tick()
+    const result = await this.proof.retranslate(sentence, this.language)
+    if (this.valid) this.tick()
+    return { result }
+  }
+  private show(item: Subject, shown?: { original: string; zh: string }) {
+    const { line } = item
+    const vision =
+      shown && !this.proof.corrected(line) && !this.proof.isPending(line) ? shown : undefined
+    const original = vision?.original || item.text
+    const zh = this.wait.holding && this.proof.isPending(line) ? '' : vision?.zh || line.zh
+    if (!this.avoid && item.text && line.zh && pref.keySet)
+      this.onScreen = original === item.text ? item : { ...item, displayText: original }
+    const translation = this.proof.tutorial.display(
+      line,
+      original,
+      { zh, terms: line.terms },
+      !document.hidden && !this.avoid,
+    )
+    this.ui.render(original, translation, pref.mode, true)
+  }
+  private async inspect() {
+    this.checkAt = performance.now() + 1200
+    const token = this.token
+    let meta = await send({ type: 'inspect', id: this.id })
+    if (!this.valid || token !== this.token) return
+    // Bilibili can briefly lose the manifest while seeking or switching quality.
+    // Keep a loaded caption track if the same CID and audio return immediately.
+    if (meta.error && this.cues.length) {
+      await sleep(400)
+      if (!this.valid || token !== this.token) return
+      meta = await send({ type: 'inspect', id: this.id })
+      if (!this.valid || token !== this.token) return
+    }
+    if (
+      meta.error ||
+      meta.audioSource !== this.audioTrack ||
+      (!this.cues.length && this.mediaSrc !== this.video.currentSrc)
+    ) {
+      this.selected = ''
+      this.tracks = []
+      this.avoid = false
+      this.ui.avoid(false)
+      this.invalidateContext()
+      this.reset()
+    }
+  }
+  private get preparing() {
+    return this.speech instanceof Ahead && this.speech.preparing
+  }
+  private async supplement(hit: CachedLine) {
+    if (
+      this.filling ||
+      this.fillAttempt === hit ||
+      this.avoid ||
+      !pref.keySet ||
+      (this.video.paused && !this.preparing)
+    )
+      return
+    this.filling = this.fillAttempt = hit
+    if (pref.sync) this.wait.begin('supplement:' + hit.start, 'translate')
+    const token = this.token
+    const started = Date.now()
+    const batch = rangeBatch([hit], 0, 1, this.lang || this.probe.lang || 'auto')
+    const response = await send({
+      type: 'translate',
+      id: this.id,
+      token,
+      track: 'audio',
+      audioTrack: this.audioTrack,
+      batch,
+      previous: [],
+      supplement: true,
+      technical: this.proof.tutorial.active,
+      context: this.hints(this.context.hints(hit.start, true)),
+    })
+    if (!this.valid || token !== this.token) return
+    this.filling = undefined
+    if (this.avoid) return
+    const visible = this.audio?.at(this.video.currentTime) === hit
+    const zh = response.groups?.[0]?.zh
+    if (!zh) {
+      if (visible || this.preparing) this.tell(response.error || 'format')
+      return
+    }
+    hit.terms = response.groups[0].terms
+    hit.zh = zh
+    hit.originalOnly = false
+    this.remember([{ ...hit, upgrade: true }], started)
+    void this.proof.check([spokenSubject(hit)], this.language, started)
+    if (visible && !this.preparing && !this.proof.isPending(hit)) this.wait.finish()
+  }
+  setAvoid(value: boolean) {
+    if (!bili || value === this.avoid) return
+    this.proof.reset()
+    this.avoid = value
+    this.ui.avoid(value)
+    // Do not interrupt a first language probe (or lose the segment already
+    // being transcribed) just because the display mode changed.
+    if (this.speech instanceof Speech && this.speech.recognizing && !this.filling) {
+      this.vision.reset()
+      this.stopSummary()
+      return
+    }
+    this.invalidateContext()
+    this.vision.reset()
+    this.reset()
+    this.tick()
+  }
   private nextAudioCheck = Infinity
   private async checkAudioTrack() {
     const token = this.token
@@ -147,6 +318,7 @@ class Playback {
       !this.valid ||
       this.ad ||
       !this.enabled ||
+      this.avoid ||
       !pref.context ||
       this.video.seeking ||
       (this.video.paused && !this.wait.holding) ||
@@ -159,6 +331,7 @@ class Playback {
       id: this.id,
       token: this.summaryToken,
       track: this.speech ? 'audio' : this.selected,
+      audioTrack: this.audioTrack,
     })
     if (this.valid && !this.ad && this.enabled) return answer.data
   })
@@ -170,7 +343,10 @@ class Playback {
   }
 
   configureContext() {
-    if (this.context.enabled !== pref.context) this.stopSummary()
+    if (this.context.enabled !== pref.context) {
+      this.stopSummary()
+      this.proof.reset()
+    }
     this.context.configure(pref.context, pref.contextMinutes)
   }
 
@@ -200,6 +376,7 @@ class Playback {
       () =>
         this.valid &&
         this.enabled &&
+        !this.avoid &&
         pref.keySet &&
         !this.ad &&
         !video.seeking &&
@@ -218,6 +395,8 @@ class Playback {
       video,
       () => this.valid && !this.ad && this.player.isConnected && this.video.isConnected,
       (text) => this.ui.message(text),
+      (stage) => this.ui.progress(stage),
+      bili ? () => startup.allowPlay() : undefined,
     )
     bufferSetting(this.enabled)
     video.addEventListener('seeking', this.seek)
@@ -231,6 +410,7 @@ class Playback {
   }
   get label() {
     if (this.wait.holding && this.status !== 'speaking') return 'syncing'
+    if (this.avoid && this.status === 'recognizing') return 'listening'
     if (this.enabled && (this.status === 'ready' || this.status === 'speaking')) return this.status
     return this.enabled
       ? !pref.permitted
@@ -248,7 +428,8 @@ class Playback {
   cancel() {
     this.vision.reset()
     this.stopSummary()
-    if (this.pending !== -1 || this.speech) void send({ type: 'stop', token: this.token })
+    this.proof.reset()
+    void send({ type: 'stop', token: this.token })
     this.speech?.close()
     this.speech = undefined
     this.pending = -1
@@ -257,29 +438,46 @@ class Playback {
     this.retries = 0
     this.backoff = 0
   }
+  private rewinding?: number
   seek = () => {
+    if (
+      this.rewinding !== undefined &&
+      !startup.manual &&
+      Math.abs(this.video.currentTime - this.rewinding) < 0.1
+    )
+      return
+    this.rewinding = undefined
+    this.proof.tutorial.leave()
     this.vision.reset()
-    this.wait.reset()
-    if (this.audio) this.reset()
+    // Restoring a saved time fires seeking while the new part is still loading.
+    const keep = bili && this.wait.holding && !startup.manual && !this.wait.sourceChanged
+    if (!keep) this.wait.reset()
+    if (this.audio) this.reset(keep)
     else if (this.pending >= 0) this.cancel()
-    else this.stopSummary()
+    else {
+      this.stopSummary()
+      this.proof.display(undefined)
+    }
     this.resultEpoch = new WeakMap()
     this.ui.render('', '', pref.mode, this.cues.length > 0 && this.enabled)
     this.fill = true
   }
   resume = () => {
+    this.rewinding = undefined
     this.tick()
   }
-  reset() {
-    this.wait.reset()
+  reset(keepWait = false) {
+    if (!keepWait) this.wait.reset()
+    this.rewinding = undefined
     this.cancel()
     this.loading = false
     this.status = 'idle'
-    this.started = false
+    this.started = keepWait
     this.cues = []
     this.batches = []
     this.owner = []
     this.results.clear()
+    this.filling = this.fillAttempt = undefined
     this.audio = undefined
     this.blocked = ''
     this.cacheFailed = false
@@ -288,6 +486,7 @@ class Playback {
     this.expires = Infinity
     this.cacheSource = ''
     this.failed.clear()
+    this.reportedBatch = -1
     this.source = ''
     this.notice = false
     this.ui.render('', '', pref.mode, false)
@@ -304,6 +503,8 @@ class Playback {
   }
   toggle(force?: boolean) {
     this.enabled = force ?? !this.enabled
+    if (this.enabled && bili && this.probe.attempted && !this.probe.lang)
+      this.probe = new LanguageProbe()
     bufferSetting(this.enabled)
     this.reset()
     if (!this.enabled) this.tell('off')
@@ -321,6 +522,13 @@ class Playback {
     const token = this.token
     const hooks: Hooks = {
       context: this.context,
+      originalOnly: () => this.avoid,
+      pauseAtLimit: bili,
+      startupSeconds: bili ? 6 : undefined,
+      supplement: (line) => void this.supplement(line),
+      pending: (line) => this.proof.isPending(line),
+      check: (lines, started) =>
+        void this.proof.check(lines.map(spokenSubject), this.language, started),
       cached: this.audio,
       save: (line, started) => {
         if (this.valid && token === this.token) this.remember([line], started)
@@ -333,8 +541,40 @@ class Playback {
         !this.ad &&
         !this.video.seeking,
       request: (payload) => {
+        if (bili && 'type' in payload && payload.type === 'recognize' && !lang) {
+          return this.probe.recognize((probe) =>
+            send({
+              ...payload,
+              ...(probe || this.avoid ? { context: undefined } : {}),
+              probe,
+              id: this.id,
+              token,
+              audioTrack: this.audioTrack,
+            }),
+          )
+        }
+        if (this.avoid)
+          return send({
+            ...payload,
+            context: undefined,
+            id: this.id,
+            token,
+            audioTrack: this.audioTrack,
+          })
         if ('type' in payload && (payload.type === 'recognize' || payload.type === 'translate'))
           this.notifyContext()
+        if ('type' in payload && payload.type === 'translate' && 'batch' in payload) {
+          const batch = payload.batch as Batch
+          this.proof.tutorial.observe(this.title, batch.rows.map((r) => r.text).join(' '))
+          return send({
+            ...payload,
+            id: this.id,
+            token,
+            audioTrack: this.audioTrack,
+            technical: this.proof.tutorial.active,
+            context: this.hints((payload as { context?: VideoHints }).context),
+          })
+        }
         return send({ ...payload, id: this.id, token, audioTrack: this.audioTrack })
       },
       error: (code) => {
@@ -347,6 +587,7 @@ class Playback {
       },
     }
     if (
+      !this.avoid &&
       pref.sync &&
       this.video.currentSrc.startsWith('blob:') &&
       !this.video.mediaKeys &&
@@ -362,7 +603,9 @@ class Playback {
       this.source = '语音识别（实时）'
       this.speech = new Speech(this.video, hooks, lang, pref.sync ? this.wait : undefined)
     }
-    if (!this.audio?.covered(this.video.currentTime)) {
+    if (this.speech instanceof Ahead) {
+      this.wait.progress('audio')
+    } else if (!this.audio?.covered(this.video.currentTime)) {
       this.tell('listening')
       this.notice = true
     }
@@ -370,36 +613,88 @@ class Playback {
   async load() {
     this.loading = true
     this.status = 'loading'
+    // Do not let network latency or a cache lookup advance the opening scene.
+    if (bili) {
+      const at = startup.take(this.video, this.id)
+      if (pref.sync && pref.keySet && !this.avoid) {
+        this.wait.begin('startup', 'source')
+        if (at !== undefined && this.wait.holding && !this.wait.sourceChanged) {
+          // Consume the rewind before seeking. seeked will re-enter load under the same pause.
+          this.rewinding = at
+          try {
+            this.video.currentTime = at
+            if (this.video.seeking) {
+              this.loading = false
+              this.status = 'idle'
+              return
+            }
+          } catch {
+            /* the seekable range may have changed */
+          }
+          this.rewinding = undefined
+        }
+      }
+    }
     const token = this.token
     try {
       let meta: any
-      for (let i = 0; i < 6; i++) {
+      const started = performance.now()
+      for (let i = 0; ; i++) {
         meta = await send({ type: 'source', id: this.id })
         if (!this.valid || this.token !== token) return
         if (
           meta.error !== 'loading' &&
           meta.error !== 'read' &&
-          (meta.error || meta.tracks?.length || (pref.asr && meta.canListen) || i >= 2)
+          (bili || meta.error || meta.tracks?.length || (pref.asr && meta.canListen) || i >= 2)
         )
           break
+        // Wait longer for a slow part change without repeatedly hitting the API.
+        const changingPart = bili && meta.error === 'loading'
+        if (i >= (changingPart ? 15 : 5) || (bili && performance.now() - started >= 10000)) break
         await sleep(600)
         if (!this.valid || this.token !== token) return
       }
-      if (meta.error) return this.tell(meta.error === 'loading' ? 'read' : meta.error)
+      if (meta.error) {
+        if (bili) this.tracks = []
+        return this.tell(meta.error === 'loading' ? 'read' : meta.error)
+      }
       this.title = meta.title || ''
+      this.proof.tutorial.observe(this.title, '')
       this.tracks = meta.tracks
-      const auto = choose(this.tracks, meta.lang)
+      let auto = choose(this.tracks, meta.lang)
+      if (bili) {
+        this.audioTrack = meta.audioSource
+        this.mediaSrc = this.video.currentSrc
+        this.checkAt = performance.now() + 1200
+        if (this.probeTrack !== this.audioTrack) {
+          if (this.probeTrack) {
+            this.selected = ''
+            this.invalidateContext()
+            this.vision.changeSource()
+          }
+          this.probeTrack = this.audioTrack
+          this.probe = new LanguageProbe()
+        }
+        if (!meta.lang && !meta.canListen) {
+          const foreign = this.tracks.filter((t) => !isChinese(t.lang))
+          if (foreign.length && new Set(foreign.map((t) => t.lang.split('-')[0])).size === 1)
+            auto = choose(this.tracks, foreign[0].lang)
+        }
+        if (meta.canListen && auto === 'noSource' && pref.asr) auto = 'none'
+        if (isChinese(this.probe.lang)) return this.tell('chinese')
+        this.lang = meta.lang
+      }
       if (auto === 'chinese') return this.tell(auto)
       if (auto === 'none' && pref.asr) {
         if (!meta.canListen) return this.tell('read')
         this.audioTrack = meta.audioSource
-        if (meta.multipleAudio || meta.audioSource !== 'default')
+        if (!bili && (meta.multipleAudio || meta.audioSource !== 'default'))
           this.nextAudioCheck = performance.now() + 1000
         const source = meta.audioSource
           ? JSON.stringify([
               'audio',
               meta.audioSource,
-              meta.lang,
+              bili ? '' : meta.lang,
               meta.lengthSeconds || Math.round(this.video.duration) || 0,
             ])
           : ''
@@ -407,37 +702,73 @@ class Playback {
         if (!this.valid || this.token !== token) return
         this.restoreSource(source, lines)
         this.audio = new AudioTimeline(lines)
+        this.proof.tutorial.observe(
+          this.title,
+          lines
+            .slice(0, 20)
+            .map((l) => l.text)
+            .join(' '),
+        )
         this.source = '语音识别'
+        if (bili && !meta.lang && this.audio.lines.length && !this.probe.lang)
+          this.probe.lang = 'auto'
         if (pref.keySet) this.startSpeech(meta.lang)
+        // Transfer the same hold to Ahead. Only live capture needs immediate playback.
+        if (bili && !(this.speech instanceof Ahead)) this.wait.finish()
         return
       }
       const target = this.tracks.find((t) => t.id === (this.selected || auto))
       if (!target) return this.tell(this.selected ? 'read' : auto)
       this.selected = target.id
       if (isChinese(target.lang)) return this.tell('chinese')
-      const source = JSON.stringify(['captions', target.id, target.lang, target.auto])
+      if (bili) this.wait.progress('captions')
+      const source = JSON.stringify([
+        'captions',
+        target.id,
+        target.lang,
+        target.auto,
+        ...(bili ? [this.audioTrack] : []),
+      ])
       const lines = await this.cached(source)
       if (!this.valid || this.token !== token) return
-      if (!lines.length && !pref.keySet) {
+      if (!this.avoid && !lines.length && !pref.keySet) {
         this.status = pref.permitted ? 'missing' : 'permission'
         return
       }
       // Preserve the cold-start hold while YouTube fetches the original track.
-      if (pref.sync && !lines.length) this.wait.begin()
-      const data = await send({ type: 'source', id: this.id, track: target.id })
+      if (!this.avoid && pref.sync && !lines.length) this.wait.begin()
+      const readTrack = () => send({ type: 'source', id: this.id, track: target.id })
+      let data = await readTrack()
       if (!this.valid || this.token !== token) return
-      if (data.error) return this.tell(data.error)
+      // Only retry the subtitle file, never a paid request or a login restriction.
+      if (bili && (data.error === 'read' || data.error === 'loading')) {
+        await sleep(600)
+        if (!this.valid || this.token !== token) return
+        data = await readTrack()
+        if (!this.valid || this.token !== token) return
+      }
+      if (data.error) return this.tell(data.error === 'loading' ? 'read' : data.error)
+      if (bili && data.audioSource !== this.audioTrack) return this.reset()
       const cues = data.events ? parseJson3(data.events) : clean(data.cues || [])
       if (!cues.length) return this.tell('read')
       this.restoreSource(source, lines)
       this.context.select(target.id, this.title)
       this.cues = cues
+      this.proof.tutorial.observe(
+        this.title,
+        cues
+          .slice(0, 30)
+          .map((c) => c.text)
+          .join(' '),
+      )
       this.source = data.source
       const restored = restore(cues, target.lang, lines)
       this.results = restored.results
       this.owner = restored.owner
       this.batches = restored.batches
-      this.status = this.results.has(locate(cues, this.video.currentTime)) ? 'ready' : 'waiting'
+      const current = locate(cues, this.video.currentTime)
+      if (bili) this.wait.bindStartup('caption:' + this.owner[current])
+      this.status = this.results.has(current) ? 'ready' : 'waiting'
     } catch {
       if (this.valid && token === this.token) this.tell('read')
     } finally {
@@ -452,6 +783,8 @@ class Playback {
     const first = batch.rows[0].id
     this.notifyContext()
     const epoch = this.context.epoch
+    this.proof.tutorial.observe(this.title, batch.rows.map((r) => r.text).join(' '))
+    const technical = this.proof.tutorial.active
     const previous = [...new Set([this.results.get(first - 2), this.results.get(first - 1)])]
       .filter((g) => g && this.resultEpoch.get(g) === epoch)
       .map((g) => g!.zh)
@@ -459,14 +792,20 @@ class Playback {
       type: 'translate',
       id: this.id,
       track: this.selected,
+      audioTrack: this.audioTrack,
       token,
       batch,
       previous,
-      context: this.context.hints(this.cues[first].start),
+      technical,
+      context: this.hints(this.context.hints(this.cues[first].start)),
     })
     if (!this.valid || token !== this.token) return
     this.pending = -1
-    if (answer.error === 'stale' || epoch !== this.context.epoch) return
+    if (answer.error === 'stale' || epoch !== this.context.epoch) {
+      // A temporarily missing manifest must not cause 10 requests per second.
+      if (bili && answer.error === 'stale') this.backoff = Date.now() + 1200
+      return
+    }
     const error = answer.error
     if (error) {
       if (
@@ -478,12 +817,14 @@ class Playback {
         return
       }
       if (error === 'format' || error === 'refused') {
-        this.failed.add(index)
-        this.tell(error)
+        this.failed.set(index, error)
+        // Background batches can be up to a minute ahead of the visible line.
+        if (!bili) this.tell(error)
       } else {
         this.backoff = Date.now() + (error === 'rate' ? 12000 : 3000)
         if (++this.retries >= 3) this.backoff = Infinity
-        this.tell(error === 'rate' ? 'rate' : 'network')
+        if (this.wait.holding && Number.isFinite(this.backoff)) this.wait.progress('retry')
+        else this.tell(error === 'rate' ? 'rate' : 'network')
       }
       return
     }
@@ -507,10 +848,26 @@ class Playback {
     this.remember(
       groups.map((g) => {
         const { start, end, original, zh } = this.caption(g)
-        return { start, end, text: original, zh, cues: this.cues.slice(g.first, g.last + 1) }
+        return {
+          start,
+          end,
+          text: original,
+          zh,
+          terms: g.terms,
+          cues: this.cues.slice(g.first, g.last + 1),
+        }
       }),
       started,
     )
+    if (technical)
+      void this.proof.check(
+        groups.map((line) => {
+          const { start, end, original } = this.caption(line)
+          return { line, start, end, text: original }
+        }),
+        batch.lang,
+        started,
+      )
     const last = groups.at(-1)?.last
     if (
       last !== undefined &&
@@ -563,17 +920,31 @@ class Playback {
     }
   }
   tick() {
+    this.onScreen = undefined
+    this.updateFrame()
+    this.proof.display(this.onScreen)
+  }
+  private updateFrame() {
     if (!this.valid) return
     const { player, video } = this
     const ad = this.ad
     this.ui.mount(
       this.enabled,
       errors[this.label] || '',
-      !player.classList.contains('ytp-autohide'),
+      bili
+        ? !player.classList.contains('bpx-state-no-cursor')
+        : !player.classList.contains('ytp-autohide'),
     )
-    if (!this.enabled) return
+    if (!this.enabled) {
+      if (bili && !video.paused) startup.take(video, this.id)
+      return
+    }
+    // A reused element can receive the new media URL after the page URL changes.
+    if (bili && this.wait.sourceChanged) this.reset()
+    if (bili && this.audioTrack && performance.now() >= this.checkAt) void this.inspect()
     if (Date.now() >= this.expires) this.reset()
     if (ad || video.seeking || video.ended) this.vision.tick('')
+    if (bili && video.seeking && this.wait.holding && !ad) return
     if (ad || video.seeking || (video.ended && !this.speech)) {
       if (ad || video.ended) this.wait.finish(false)
       if (this.audio) this.reset()
@@ -587,20 +958,41 @@ class Playback {
       const time = video.currentTime
       const line = this.speech?.tick()
       if (!this.audio) return
+      if (this.preparing) {
+        this.status = 'syncing'
+        this.ui.render('', '', pref.mode, false)
+        return
+      }
       const hit = this.audio.at(time)
+      if (hit?.originalOnly && !this.avoid) void this.supplement(hit)
       if (hit || this.audio.covered(time) || !line) {
         this.vision.suspend()
-        this.status = hit ? 'speaking' : this.blocked || 'listening'
+        this.status = hit
+          ? this.filling === hit
+            ? 'waiting'
+            : 'speaking'
+          : this.blocked || 'listening'
         if (hit && this.notice) {
           this.ui.message('')
           this.notice = false
         }
-        this.ui.render(hit?.text ?? '', hit?.zh ?? '', pref.mode, !!hit)
+        if (hit) {
+          if (this.proof.isPending(hit) && pref.sync) {
+            if (this.wait.holding) this.wait.progress('review')
+            else this.wait.begin('cached-review:' + hit.start, 'review')
+          } else if (!this.filling) this.wait.finish()
+          this.show(spokenSubject(hit))
+        } else this.ui.render('', '', pref.mode, false)
         return
       }
       if (!this.speech) return
-      this.status = line.zh ? 'speaking' : line.busy ? 'recognizing' : 'listening'
-      if (line.zh && this.notice) {
+      this.status =
+        line.zh || (this.avoid && line.original)
+          ? 'speaking'
+          : line.busy
+            ? 'recognizing'
+            : 'listening'
+      if ((line.zh || (this.avoid && line.original)) && this.notice) {
         this.ui.message('')
         this.notice = false
       }
@@ -619,7 +1011,8 @@ class Playback {
           : undefined,
       )
       const shown = line.zh && reviewed ? reviewed : line
-      this.ui.render(shown.original, shown.zh, pref.mode, !!line.original)
+      if ('subject' in line && line.subject) this.show(spokenSubject(line.subject), shown)
+      else this.ui.render(shown.original, shown.zh, pref.mode, !!line.original)
       return
     }
     if (!this.cues.length) {
@@ -628,18 +1021,67 @@ class Playback {
     }
     const time = video.currentTime
     const i = locate(this.cues, time)
+    if (this.avoid) {
+      const c = this.cues[i]
+      this.wait.finish()
+      this.status = 'ready'
+      this.ui.render(c && c.start <= time ? c.text : '', '', pref.mode, true)
+      return
+    }
     if (pref.keySet) this.pump(i, time)
     const c = this.cues[i],
       group = this.results.get(i)
+    // Do not interrupt a translated line for a pending prefetch. On Bilibili
+    // wait again when playback actually reaches a different untranslated batch.
+    const retrying = this.backoff > 0 && Number.isFinite(this.backoff)
     const waiting =
-      c && !group && !this.failed.has(this.owner[i]) && this.pending >= 0 && c.start <= time + 6
+      c &&
+      !group &&
+      !this.failed.has(this.owner[i]) &&
+      (this.pending >= 0 || retrying) &&
+      (bili ? this.wait.holding || c.start <= time + 0.1 : c.start <= time + 6)
     if (!pref.keySet && !group) {
       this.status = pref.permitted ? 'missing' : 'permission'
       this.ui.render('', '', pref.mode, false)
       return
     }
-    if (waiting && pref.sync) this.wait.begin()
-    else this.wait.finish()
+    if (
+      group &&
+      pref.sync &&
+      this.proof.isPending(group) &&
+      this.cues[group.first].start <= time + 0.1
+    ) {
+      const key = 'review:' + group.first
+      if (this.wait.holding) {
+        this.wait.bindStartup(key)
+        this.wait.progress('review')
+      } else this.wait.begin(key, 'review')
+    } else if (waiting && pref.sync) {
+      const stage = this.pending >= 0 ? 'translate' : 'retry'
+      const key = bili ? 'caption:' + this.owner[i] : undefined
+      if (this.wait.holding) {
+        if (key) this.wait.bindStartup(key)
+        this.wait.progress(stage)
+      } else this.wait.begin(key, stage)
+    } else if (bili && this.wait.holding && c && !group) {
+      // A long silent intro can put the first line outside the prefetch range.
+      // Allow a fresh hold when playback reaches it.
+      this.wait.reset()
+    } else this.wait.finish()
+    if (bili) {
+      const failed = c && c.start <= time && !group ? this.failed.get(this.owner[i]) : undefined
+      if (failed) {
+        if (this.reportedBatch !== this.owner[i]) {
+          this.reportedBatch = this.owner[i]
+          this.tell(failed)
+        }
+        this.status = failed
+      } else if (this.reportedBatch !== -1) {
+        this.reportedBatch = -1
+        this.ui.message('')
+        this.status = group ? 'ready' : 'waiting'
+      }
+    }
     if (!c || (c.start > time && (!group || this.cues[group.first].start > time))) {
       if (this.results.size && (!group || !this.resultEpoch.has(group))) this.vision.suspend()
       else this.vision.tick(this.selected)
@@ -650,10 +1092,11 @@ class Playback {
       if (this.notice) this.ui.message('')
       this.notice = false
       const line = this.caption(group)
+      const item = { line: group, text: line.original, start: line.start, end: line.end }
       if (!this.resultEpoch.has(group)) {
         this.vision.suspend()
         this.status = 'ready'
-        this.ui.render(line.original, line.zh, pref.mode, true)
+        this.show(item)
         return
       }
       const shown =
@@ -663,7 +1106,7 @@ class Playback {
             return []
           return [this.caption(next)]
         }) ?? line
-      this.ui.render(shown.original, shown.zh, pref.mode, true)
+      this.show(item, shown)
     } else {
       if (this.blocked) this.status = this.blocked
       this.vision.tick(this.selected)
@@ -671,6 +1114,7 @@ class Playback {
       if (
         pref.keySet &&
         pref.mode === 'only' &&
+        !this.wait.holding &&
         !this.notice &&
         !this.failed.has(this.owner[i]) &&
         this.backoff === 0
@@ -684,7 +1128,10 @@ class Playback {
     return {
       id: this.id,
       status: this.label,
+      bili,
+      avoid: this.avoid,
       ...this.vision.info(),
+      ...this.proof.info(),
       tracks: this.tracks,
       selected: this.selected,
       source: this.source,
@@ -695,28 +1142,49 @@ class Playback {
   }
 }
 
+let watched: HTMLVideoElement | undefined
+function watchStart(video?: HTMLVideoElement) {
+  if (video === watched) return
+  watched = video
+  const target = video ?? document
+  target.dispatchEvent(new Event('sm-bili-watch'))
+}
 function cycle() {
-  if (!chrome.runtime?.id) {
-    bufferSetting(false)
-    current?.dispose()
-    clearInterval(timer)
-    return
-  }
+  if (!chrome.runtime?.id) return shutdown()
   if (!loaded) return
   const id = watchId()
-  const p = id ? document.querySelector<HTMLElement>('#movie_player') : null
-  const v = p?.querySelector<HTMLVideoElement>('video.html5-main-video,video')
+  const p = id
+    ? document.querySelector<HTMLElement>(
+        bili
+          ? '#bilibili-player .bpx-player-container, #bilibili-player .bilibili-player-video-wrap'
+          : '#movie_player',
+      )
+    : null
+  const v = p?.querySelector<HTMLVideoElement>(
+    bili
+      ? '.bpx-player-video-wrap video, .bilibili-player-video video'
+      : 'video.html5-main-video,video',
+  )
   if (current && (current.id !== id || current.video !== v || current.player !== p)) {
-    current.dispose()
-    current = undefined
+    const previous = current
+    current = bili && id && v && p && previous.video === v ? new Playback(id, p, v) : undefined
+    if (current?.wait.inherit(previous.wait)) {
+      if (current.enabled && pref.sync && pref.keySet) current.started = true
+      else current.wait.finish()
+    }
+    previous.dispose()
   }
   if (id && p && v && !current) current = new Playback(id, p, v)
   current?.tick()
+  if (bili)
+    watchStart(
+      current?.enabled && pref.sync && pref.keySet && !current.started && v?.paused ? v : undefined,
+    )
 }
 let refreshId = 0
 async function refresh() {
   const id = ++refreshId
-  const next = await send({ type: 'prefs' })
+  const next = await send({ type: 'prefs', startup: bili && !loaded })
   if (next.error || id !== refreshId) return
   const changedAuto = next.auto !== pref.auto
   bufferSetting(false)
@@ -732,7 +1200,11 @@ async function refresh() {
   } else bufferSetting()
   cycle()
 }
-chrome.runtime.onMessage.addListener((m, _s, reply) => {
+function onMessage(m: any, _s: chrome.runtime.MessageSender, reply: (v: any) => void) {
+  if (m.type === 'biliDisabled' && bili) {
+    shutdown()
+    return
+  }
   if (m.type === 'visionCheck') {
     reply(
       current && current.valid
@@ -745,6 +1217,7 @@ chrome.runtime.onMessage.addListener((m, _s, reply) => {
     )
     return
   }
+  if (m.type === 'cacheCleared' && current && (!m.id || current.id === m.id)) current.clearEdits()
   if (m.type === 'visionChanged') void current?.vision.configure()
   if (m.type === 'refresh') {
     current?.vision.close()
@@ -757,6 +1230,7 @@ chrome.runtime.onMessage.addListener((m, _s, reply) => {
     current?.configureContext()
   }
   if (m.type === 'modelChanged' && pref.provider === 'openai') {
+    current?.clearEdits()
     pref.model = m.model
     void current?.vision.configure()
     current?.invalidateContext()
@@ -771,7 +1245,10 @@ chrome.runtime.onMessage.addListener((m, _s, reply) => {
   if (m.type === 'asrSetting') {
     pref.asr = m.enabled
     bufferSetting(current?.enabled)
-    if (current && (current.audioActive || ['none', 'audio'].includes(current.status)))
+    if (
+      current &&
+      (current.audioActive || ['none', 'noSource', 'probe', 'audio'].includes(current.status))
+    )
       current.reset()
   }
   if (m.type === 'fonts') {
@@ -783,6 +1260,12 @@ chrome.runtime.onMessage.addListener((m, _s, reply) => {
     cycle()
   }
   if (current && current.id === m.id) {
+    if (m.type === 'tutorial') current.setTutorial(m.value)
+    if (m.type === 'retranslate') {
+      void current.retranslate(m.sentence).then(reply, () => reply({ result: 'failed' }))
+      return true
+    }
+    if (m.type === 'avoid') current.setAvoid(m.value === true)
     if (m.type === 'track') {
       current.selected = m.track
       current.toggle(true)
@@ -790,12 +1273,81 @@ chrome.runtime.onMessage.addListener((m, _s, reply) => {
     if (m.type === 'toggle') current.toggle(m.value)
   }
   reply(current?.info() ?? null)
-})
-const timer = setInterval(cycle, 100)
-document.addEventListener('yt-navigate-finish', cycle)
-window.addEventListener('pagehide', () => {
+}
+let timer: ReturnType<typeof setInterval>
+const world = globalThis as typeof globalThis & { __shuangmu?: boolean }
+function hide() {
   bufferSetting(false)
+  watchStart()
   current?.dispose()
   current = undefined
-})
-void refresh()
+}
+// Media events do not bubble. Listen in capture phase so first playback and
+// same-document part changes need not wait for the polling fallback.
+const navigationEvents = (window as Window & { navigation?: EventTarget }).navigation
+const startupEvents = [
+  'sm-bili-start',
+  'play',
+  'playing',
+  'loadedmetadata',
+  'loadeddata',
+  'seeking',
+  'seeked',
+]
+function onMediaStart(event: Event) {
+  const v = event.target
+  if (!(v instanceof HTMLVideoElement) || !v.closest('#bilibili-player')) return
+  const id = watchId()
+  if (id) startup.observe(v, id, event.type)
+  if (event.type !== 'seeking' && event.type !== 'seeked') cycle()
+}
+function onPlayerInput(event: Event) {
+  if (!event.isTrusted || !(event.target instanceof Element)) return
+  const target = event.target
+  const held = !!current?.wait.holding
+  if (event instanceof KeyboardEvent) {
+    if (target.closest('input,textarea,[contenteditable=true]')) return
+    if (['Space', 'KeyK', 'MediaPlayPause', 'Enter'].includes(event.code)) startup.input(held)
+    else if (
+      ['ArrowLeft', 'ArrowRight', 'KeyJ', 'KeyL', 'Home', 'End'].includes(event.code) ||
+      event.code.startsWith('Digit')
+    )
+      startup.input(false)
+  } else if (target.closest('#bilibili-player')) {
+    const play = target.closest(
+      'video,.bpx-player-video-wrap,.bpx-player-ctrl-play,.bpx-player-state-wrap,.bpx-player-dm-wrap,.bpx-player-video-perch,.bpx-player-video-state',
+    )
+    if (play || target.matches('.bpx-player-video-area')) startup.input(held)
+    else if (target.closest('.bpx-player-progress,[role=slider]')) startup.input(false)
+  }
+}
+const inputs = ['pointerdown', 'click', 'keydown']
+function shutdown() {
+  ++refreshId
+  loaded = false
+  clearInterval(timer)
+  if (bili) {
+    for (const type of inputs) document.removeEventListener(type, onPlayerInput, true)
+    for (const type of startupEvents) document.removeEventListener(type, onMediaStart, true)
+    navigationEvents?.removeEventListener('currententrychange', cycle)
+  } else document.removeEventListener('yt-navigate-finish', cycle)
+  hide()
+  if (chrome.runtime?.id) {
+    if (bili) document.dispatchEvent(new Event('sm-bili-disconnect'))
+    chrome.runtime.onMessage.removeListener(onMessage)
+  }
+  window.removeEventListener('pagehide', hide)
+  world.__shuangmu = false
+}
+if (!world.__shuangmu) {
+  world.__shuangmu = true
+  chrome.runtime.onMessage.addListener(onMessage)
+  timer = setInterval(cycle, 100)
+  if (bili) {
+    for (const type of inputs) document.addEventListener(type, onPlayerInput, true)
+    for (const type of startupEvents) document.addEventListener(type, onMediaStart, true)
+    navigationEvents?.addEventListener('currententrychange', cycle)
+  } else document.addEventListener('yt-navigate-finish', cycle)
+  window.addEventListener('pagehide', hide)
+  void refresh()
+}

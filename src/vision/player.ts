@@ -30,7 +30,7 @@ export class Overlay {
   }
 }
 export class Vision {
-  readonly instance = crypto.randomUUID()
+  instance = crypto.randomUUID()
   private frames: Frames
   private overlay = new Overlay()
   private grant = ''
@@ -64,6 +64,11 @@ export class Vision {
       scope: this.scope,
       visionStatus: protectedSource ? '当前视频不支持读取画面' : this.frames.error || this.status,
     }
+  }
+  changeSource() {
+    // A different audio track requires a fresh one-video grant.
+    this.instance = crypto.randomUUID()
+    void this.configure()
   }
   async configure() {
     const version = ++this.version

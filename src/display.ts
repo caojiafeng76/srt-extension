@@ -1,9 +1,13 @@
 import type { Mode } from './core'
 import type { Fonts } from './fonts'
+import { waitStages, type WaitStage } from './wait'
 
 export function display(player: HTMLElement, toggle: () => void) {
+  const bili = location.hostname === 'www.bilibili.com'
+  let raised = false
   const button = document.createElement('button')
   button.className = 'ytp-button sm-translate'
+  if (bili) button.className = 'bpx-player-ctrl-btn sm-translate'
   button.type = 'button'
   const glyph = document.createElement('span')
   glyph.textContent = '译'
@@ -21,7 +25,17 @@ export function display(player: HTMLElement, toggle: () => void) {
  .orig{color:#f2f6fa;font-family:Arial,sans-serif;background:#020812c9}
  aside{position:absolute;top:12%;left:50%;transform:translateX(-50%);border-radius:8px;background:#081724ed;color:#f7fafb;padding:9px 15px;font:14px/1.5 system-ui;max-width:75%;text-align:center}
  aside:empty,div:empty{display:none}
+ .sm-progress{box-sizing:border-box;width:248px;max-width:92%;text-align:left;border:1px solid #ffffff24;box-shadow:0 4px 16px #0003;padding:11px 15px;direction:ltr}
+ .sm-progress:not([hidden]){display:grid;grid-template-columns:1fr auto;align-items:center;gap:7px 8px}
+ .sm-progress strong{font-size:14px;font-weight:600}
+ .sm-progress b{color:#94e3df;font-variant-numeric:tabular-nums}
+ .sm-progress progress{grid-column:1/-1;appearance:none;border:0;width:100%;height:4px;border-radius:4px;overflow:hidden}
+ .sm-progress progress::-webkit-progress-bar{background:#334758}
+ .sm-progress progress::-webkit-progress-value{background:#82d8d2;border-radius:4px;transition:width .2s}
+ .sm-progress small{grid-column:1/-1;color:#cdd8df;font:12px/1.4 system-ui}
+ @container (height<300px){.sm-progress{top:5%;padding:6px 12px;row-gap:4px}}
  @container (height<260px){:host(.controls) section{bottom:46px}}
+ :host(.raised) section,:host(.controls.raised) section{bottom:27%}
  `
   const section = document.createElement('section')
   const toast = document.createElement('aside')
@@ -35,7 +49,19 @@ export function display(player: HTMLElement, toggle: () => void) {
   const note = document.createElement('aside')
   note.style.cssText = 'top:auto;bottom:32%;font-size:13px'
   note.role = 'status'
-  root.append(style, section, toast, note)
+  // The wait belongs to the player hold, independent of transient notices.
+  const panel = document.createElement('aside')
+  panel.className = 'sm-progress'
+  panel.hidden = true
+  panel.role = 'status'
+  const stageLabel = document.createElement('strong')
+  const percent = document.createElement('b')
+  const bar = document.createElement('progress')
+  bar.max = 100
+  bar.setAttribute('aria-label', '当前字幕处理进度')
+  const hint = document.createElement('small')
+  panel.append(stageLabel, percent, bar, hint)
+  root.append(style, section, toast, note, panel)
   const sheet = document.createElement('style')
   sheet.textContent = `
  #movie_player.sm-using .ytp-caption-window-container{visibility:hidden!important}
@@ -45,6 +71,13 @@ export function display(player: HTMLElement, toggle: () => void) {
  #movie_player .sm-translate:focus-visible{outline:2px solid white}
  #movie_player.ad-showing .sm-translate,#movie_player.ad-showing .sm-layer{display:none!important}
  `
+  if (bili)
+    sheet.textContent = `
+ .bpx-player-container.sm-using .bpx-player-subtitle-wrap{visibility:hidden!important}
+ .bpx-player-container button.sm-translate{background:none;border:0;padding:0;cursor:pointer;color:white;display:flex;align-items:center;justify-content:center;width:34px}
+ .bpx-player-container .sm-translate span{font:bold 14px/1.3 system-ui;border:1px solid currentColor;border-radius:4px;padding:0 4px}
+ .bpx-player-container .sm-translate[aria-pressed=true] span{background:white;color:#133545;box-shadow:0 2px #00aeec}
+ `
   player.append(sheet, layer)
   button.addEventListener('click', (e) => {
     e.stopPropagation()
@@ -53,6 +86,11 @@ export function display(player: HTMLElement, toggle: () => void) {
   let last = '',
     timeout = 0
   return {
+    avoid(value: boolean) {
+      raised = value
+      last = ''
+      layer.classList.toggle('raised', raised)
+    },
     setFonts(fonts: Fonts) {
       zh.style.fontSize = fonts.zh + 'px'
       orig.style.fontSize = fonts.original + 'px'
@@ -60,10 +98,13 @@ export function display(player: HTMLElement, toggle: () => void) {
       orig.style.color = fonts.colors.original
     },
     mount(on: boolean, status: string, controls: boolean) {
-      const cc = player.querySelector('.ytp-subtitles-button')
+      const cc = player.querySelector(bili ? '.bpx-player-ctrl-subtitle' : '.ytp-subtitles-button')
       if (!button.isConnected || (cc && cc.parentNode !== button.parentNode)) {
         if (cc) cc.before(button)
-        else player.querySelector('.ytp-right-controls')?.prepend(button)
+        else
+          player
+            .querySelector(bili ? '.bpx-player-control-bottom-right' : '.ytp-right-controls')
+            ?.prepend(button)
       }
       if (!layer.isConnected) player.append(layer)
       layer.classList.toggle('controls', controls)
@@ -81,18 +122,30 @@ export function display(player: HTMLElement, toggle: () => void) {
         note.textContent = ''
       }, 6000)
     },
+    progress(stage?: WaitStage) {
+      panel.hidden = !stage
+      if (!stage) return
+      clearTimeout(timeout)
+      toast.textContent = ''
+      const { label, done, total } = waitStages[stage]
+      stageLabel.textContent = label
+      bar.value = Math.round((done / total) * 100)
+      percent.textContent = bar.value + '%'
+      hint.textContent = stage === 'ready' ? '即将继续播放' : '点击播放可跳过等待'
+    },
     message(text: string) {
+      if (!panel.hidden) return
       clearTimeout(timeout)
       toast.textContent = text
       if (text) timeout = window.setTimeout(() => (toast.textContent = ''), 3200)
     },
     render(source: string, translation: string, mode: Mode, active: boolean) {
-      player.classList.toggle('sm-using', active)
+      player.classList.toggle('sm-using', active && (!bili || !!source || !!translation))
       const sig = JSON.stringify([source, translation, mode])
       if (last === sig) return
       last = sig
-      orig.textContent = mode === 'only' ? '' : source
-      zh.textContent = translation
+      orig.textContent = !raised && mode === 'only' ? '' : source
+      zh.textContent = raised ? '' : translation
       section.replaceChildren(...(mode === 'original' ? [orig, zh] : [zh, orig]))
     },
     remove() {

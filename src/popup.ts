@@ -1,3 +1,4 @@
+import { biliPermission, sites } from './sites'
 import { settings } from './vision/settings'
 import { contextMinutes } from './context'
 import { openAIPermission, service } from './providers'
@@ -111,12 +112,69 @@ function mask(set: boolean) {
   key.placeholder = set ? '已保存 · 输入新密钥可替换' : '输入 sk- 开头的密钥'
   el('remove').hidden = !set
 }
+const tutorial = el<HTMLSelectElement>('tutorial')
+const retranslate = el<HTMLButtonElement>('retranslate')
+const translationResult = el('translationResult')
+let busySentence = false
+let previewId = ''
+tutorial.onchange = async () => {
+  await tell({ type: 'tutorial', value: tutorial.value })
+  await refresh()
+}
+retranslate.onclick = async () => {
+  if (!previewId || busySentence) return
+  busySentence = true
+  retranslate.disabled = true
+  translationResult.textContent = '正在重译…'
+  const data = await tell({ type: 'retranslate', sentence: previewId })
+  busySentence = false
+  await refresh()
+  translationResult.textContent =
+    data?.result === 'done'
+      ? '已更新选中的字幕'
+      : data?.result === 'changed'
+        ? '字幕已切换，请核对原文后再点一次'
+        : '未能重译，已保留原译文'
+}
+function showTutorial(data: any) {
+  el('tutorialPanel').hidden = !data
+  if (!data) return
+  if (document.activeElement !== tutorial) tutorial.value = data.tutorial || 'auto'
+  el('tutorialState').textContent = data.avoid
+    ? '避让中'
+    : data.tutorial === 'auto'
+      ? data.technical
+        ? '已识别为教程'
+        : '普通模式'
+      : ''
+  const preview = el('preview')
+  if (previewId !== data.sentence && !busySentence) translationResult.textContent = ''
+  previewId = data.sentence
+  preview.title = data.preview || ''
+  preview.textContent = data.avoid ? '硬字幕避让期间暂停翻译' : data.preview || '等待当前字幕'
+  retranslate.disabled =
+    !data.sentence || data.avoid || data.checking || data.retranslating || busySentence
+  retranslate.textContent = data.checking
+    ? '校对中…'
+    : data.retranslating
+      ? '重译中…'
+      : '重译当前句'
+}
 async function refresh() {
   const data = await tell({ type: 'info' })
   info = data ?? undefined
+  showTutorial(data)
   el<HTMLButtonElement>('clearVideo').disabled = !info?.id
   await vision()
-  if (!data) return
+  el('avoidRow').hidden = !data?.bili
+  el<HTMLInputElement>('avoid').checked = !!data?.avoid
+  if (!data) {
+    el('toggle').hidden = el('trackRow').hidden = true
+    el('details').textContent = ''
+    el('status').textContent = '打开 YouTube 或已启用的 B 站普通视频'
+    el('status').parentElement!.className = 'now'
+    return
+  }
   el('status').textContent = errors[data.status] || '正在准备字幕'
   el('status').parentElement!.className =
     'now ' +
@@ -133,6 +191,8 @@ async function refresh() {
     'funds',
     'format',
     'language',
+    'probe',
+    'biliLogin',
     'audio',
     'model',
     'speechModel',
@@ -229,6 +289,31 @@ async function init() {
     'context',
     'contextMinutes',
   ])
+  const bili = el<HTMLInputElement>('bili')
+  async function checkBili() {
+    bili.checked = await chrome.permissions.contains(biliPermission)
+  }
+  await checkBili()
+  chrome.permissions.onRemoved.addListener(() => void checkBili())
+  bili.onchange = async () => {
+    bili.disabled = true
+    try {
+      const ok = bili.checked
+        ? await chrome.permissions.request(biliPermission)
+        : await chrome.permissions.remove(biliPermission)
+      if (!ok) result('网站权限未变更', true)
+      const res = await chrome.runtime.sendMessage({ type: 'biliPermission' })
+      if (res?.error) throw Error()
+      await refresh()
+    } catch {
+      result('B 站设置失败，请重试', true)
+    } finally {
+      await checkBili()
+      bili.disabled = false
+    }
+  }
+  const avoid = el<HTMLInputElement>('avoid')
+  avoid.onchange = () => void tell({ type: 'avoid', value: avoid.checked }).then(refresh)
   const sync = el<HTMLInputElement>('sync')
   sync.checked = prefs.sync !== false
   sync.onchange = () => void local.set({ sync: sync.checked })
@@ -271,7 +356,7 @@ async function init() {
       const mode = button.dataset.mode!
       update(mode)
       await local.set({ mode })
-      for (const t of await chrome.tabs.query({ url: 'https://www.youtube.com/*' }))
+      for (const t of await chrome.tabs.query({ url: sites }))
         if (t.id) void chrome.tabs.sendMessage(t.id, { type: 'mode', mode }).catch(() => {})
     }
   track.onchange = () => {

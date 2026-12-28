@@ -21,13 +21,15 @@ export function settings(tab: number | undefined, info: () => Playback | undefin
       'openaiModel',
       'visionGrant:openai',
       'visionGrant:deepseek',
+      'visionGrant:bili:deepseek',
+      'visionGrant:bili:openai',
       'visionUsage',
       'visionLimit',
     ])
     if (seq !== rev) return
     const { provider, model, name } = service(p)
     const data = info()
-    const always = !!p['visionGrant:' + provider]
+    const always = !!p['visionGrant:' + (data?.id.startsWith('bili:') ? 'bili:' : '') + provider]
     const once = !always && data?.scope === 'once'
     const on = always || once
     const n = limit(p.visionLimit)
@@ -50,7 +52,7 @@ export function settings(tab: number | undefined, info: () => Playback | undefin
         : '已关闭，开启后发送视频画面')
     action.textContent = on ? '关闭并撤销' : '开启'
     action.disabled = !on && !data?.instance
-    action.title = action.disabled ? '请先打开 YouTube 视频' : ''
+    action.title = action.disabled ? '请先打开支持的视频' : ''
     action.onclick = () => {
       error = ''
       if (on) {

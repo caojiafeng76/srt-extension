@@ -1,3 +1,4 @@
+import { maxBufferSeconds } from './audio'
 import { clusterInfo } from './webm'
 
 // Only observe unencrypted WebM audio that the watch player has already
@@ -102,7 +103,8 @@ MediaSource.prototype.addSourceBuffer = function (mime) {
       pending = pending.slice(cluster.length)
       items = items.filter((i) => i.at !== at)
       items.push({ at, bytes: piece })
-      while (items.length > 16 || items.reduce((n, i) => n + i.bytes.length, 0) > 4194304) items.shift()
+      while (items.length > 16 || items.reduce((n, i) => n + i.bytes.length, 0) > 4194304)
+        items.shift()
     }
   }
   buffer.appendBuffer = function (data: BufferSource) {
@@ -131,7 +133,7 @@ MediaSource.prototype.addSourceBuffer = function (mime) {
   )
     return
   const item = items
-    .filter((i) => i.at <= time + 0.04 && i.at > time - 16)
+    .filter((i) => i.at <= time + 0.04 && i.at > time - maxBufferSeconds)
     .sort((a, b) => b.at - a.at)[0]
   if (!item || item.at <= last) return
   let raw = ''

@@ -1,9 +1,9 @@
-import { encodePCM, mono16, sampleRate, Segmenter } from './audio'
-import { applyNameEdits, rangeBatch, type Cue } from './core'
-import { Speech, type Hooks } from './speech'
+import { encodePCM, mono16, sampleRate, Segmenter, maxBufferSeconds } from './audio'
+import type { CachedLine } from './cache'
+import { Speech, speechCues, translateSpeech, type Hooks } from './speech'
 import type { SubtitleWait } from './wait'
 
-export interface TimedLine extends Cue {
+export interface TimedLine extends CachedLine {
   zh: string
   epoch?: number
 }
@@ -20,18 +20,31 @@ export function splitAhead(channels: Float32Array[], start: number, from: number
   }
   for (let i = offset; i < samples.length; i += 320) {
     const end = Math.min(samples.length, i + 320)
-    add(split.push(samples.subarray(i, end))?.pcm, end)
+    const cut = split.push(samples.subarray(i, end))
+    if (!cut) continue
+    const at = end - cut.remainder
+    const tail = samples.length - at
+    if (cut.reason === 'limit' && tail > 0 && tail < sampleRate * 0.25) {
+      // Avoid a separate request for a fraction of a word, or treating a tail
+      // shorter than the WAV minimum as silence. The whole block is available.
+      const boundary = at - sampleRate
+      add(cut.pcm.slice(0, -sampleRate), boundary)
+      add(samples.slice(boundary), samples.length)
+      return list
+    }
+    add(cut.pcm, at)
   }
   add(split.flush(), samples.length)
   return list
 }
 
-// Work in the YouTube media clock. Network completion only adds lines to
+// Work in the media clock. Network completion only adds lines to
 // the timeline; it never advances the active subtitle or changes playback.
 export class Ahead {
   private cursor: number
   private covered: number
   private busy = false
+  private translating = false
   private closed = false
   private lines: TimedLine[] = []
   private queue: ReturnType<typeof splitAhead> = []
@@ -42,6 +55,10 @@ export class Ahead {
   private decoder?: OfflineAudioContext
   private live?: Speech
   private completed = 0
+  private target?: number
+  get preparing() {
+    return this.target !== undefined && this.wait.holding
+  }
   get count() {
     return this.completed + (this.live?.count ?? 0)
   }
@@ -53,6 +70,11 @@ export class Ahead {
     private onMode: (live: boolean) => void,
   ) {
     this.cursor = this.covered = video.currentTime
+    if (hooks.startupSeconds) {
+      this.stalledAt = video.currentTime
+      this.wait.bindStartup('ahead:' + this.stalledAt)
+      if (this.wait.holding) this.target = video.currentTime + hooks.startupSeconds
+    }
   }
   close() {
     this.closed = true
@@ -74,7 +96,11 @@ export class Ahead {
     this.retryAt = now + (gap > 2 ? 900 : 200)
     this.missingSince ||= now
     // Keep playing the translated tail even if the next block is unavailable.
-    if (gap <= 0.01 && now - this.missingSince > 1550) {
+    if (now - this.missingSince <= 1550) return
+    // Some players stop appending while paused. Let the prepared prefix play.
+    if (this.target !== undefined && gap > 0.01) this.target = Math.min(this.target, this.cursor)
+    if (gap <= 0.01) {
+      this.target = undefined
       this.wait.finish()
       this.stalledAt = undefined
       this.live = new Speech(this.video, this.hooks, this.lang, this.wait)
@@ -92,7 +118,7 @@ export class Ahead {
       data.buffer.length > 1100000 ||
       !Number.isFinite(data.start) ||
       data.start > time + 0.05 ||
-      data.start < time - 16
+      data.start < time - maxBufferSeconds
     ) {
       return this.retry()
     }
@@ -102,8 +128,16 @@ export class Ahead {
     this.decoder ??= new OfflineAudioContext(1, 1, sampleRate)
     const audio = await this.decoder.decodeAudioData(bytes.buffer)
     if (!this.active()) return
-    const end = data.start + audio.duration
-    if (end <= time + 0.04 || audio.duration > 16 || audio.numberOfChannels > 2) {
+    const decodedEnd = data.start + audio.duration
+    // A decoded sample can differ from the end of an MSE range by a fraction of a millisecond.
+    // A truncated or overlapping append cannot be aligned reliably.
+    if (
+      data.end !== undefined &&
+      (!Number.isFinite(data.end) || Math.abs(decodedEnd - data.end) > 0.002)
+    )
+      return this.retry()
+    const end = data.end ?? decodedEnd
+    if (end <= time + 0.04 || audio.duration > maxBufferSeconds || audio.numberOfChannels > 2) {
       return this.retry()
     }
     let from = this.lastStart < 0 ? Math.max(0, this.cursor - 0.8) : this.cursor
@@ -111,7 +145,12 @@ export class Ahead {
       // A sentence may have finished during the asynchronous probe. Never
       // preempt its request or replay audio already sent for recognition.
       const tail = this.live.resumeFrom
-      if (tail === undefined || this.video.paused || end < this.video.currentTime + 0.25)
+      if (
+        tail === undefined ||
+        data.start > tail + 0.002 ||
+        this.video.paused ||
+        end < this.video.currentTime + 0.25
+      )
         return this.retry()
       from = tail
     }
@@ -177,6 +216,7 @@ export class Ahead {
         })
         if (!this.active()) return
         if (reply.error === 'stale' || context?.epoch !== epoch) {
+          if (this.preparing) return this.hooks.error('recheck')
           this.queue.shift()
           this.covered = this.queue[0]?.start ?? this.cursor
           return
@@ -184,32 +224,37 @@ export class Ahead {
         if (reply.error) return this.hooks.error(reply.error)
         if (!reply.text) this.hooks.save?.({ start, end, text: '', zh: '' }, started)
         if (reply.text && end > this.video.currentTime) {
-          const cue = { start, end, text: reply.text }
+          const cues = speechCues({ start, end, text: reply.text }, pcm)
           const before = this.lines.slice(-2).filter((c) => c.epoch === epoch && start - c.end < 12)
-          const batch = rangeBatch(
-            [...before, cue],
-            before.length,
-            before.length + 1,
-            this.lang || 'auto',
-          )
-          const result = await this.hooks.request({
-            type: 'translate',
-            track: 'audio',
-            batch,
-            previous: before.map((c) => c.zh),
-            context: context?.hints(start, true),
+          this.translating = true
+          const result = await translateSpeech(cues, before, this.lang, (batch) => {
+            if (!this.active() || context?.epoch !== epoch)
+              return Promise.resolve({ error: 'stale' })
+            return this.hooks.request({
+              type: 'translate',
+              track: 'audio',
+              batch,
+              previous: before.map((c) => c.zh),
+              context: context?.hints(start, true),
+            })
           })
           if (!this.active()) return
+          if (this.preparing && (result.error === 'stale' || context?.epoch !== epoch))
+            return this.hooks.error('recheck')
           if (result.error !== 'stale' && context?.epoch === epoch) {
-            if (result.error) return this.hooks.error(result.error)
+            if (!result.lines) return this.hooks.error(result.error)
             if (end > this.video.currentTime) {
-              const { zh, edits } = result.groups[0]
-              cue.text = applyNameEdits(cue.text, edits)
-              this.hooks.save?.({ ...cue, zh }, started)
-              context?.record({ ...cue, zh })
-              this.lines.push({ ...cue, zh, epoch })
-              this.lines = this.lines.slice(-14)
-              this.completed++
+              // Keep all upcoming sentences, even in a single dense audio block.
+              this.lines = this.lines.filter(
+                (l, i) => i >= this.lines.length - 2 || l.end > this.video.currentTime,
+              )
+              for (const line of result.lines) {
+                this.hooks.save?.(line, started)
+                context?.record(line)
+                this.lines.push(Object.assign(line, { epoch }))
+              }
+              this.hooks.check?.(result.lines, started)
+              this.completed += result.lines.length
             }
           }
         }
@@ -219,14 +264,17 @@ export class Ahead {
     } catch {
       if (this.active()) this.hooks.error('network')
     } finally {
+      this.translating = false
       this.busy = false
     }
   }
-  tick() {
+  tick():
+    | ReturnType<Speech['tick']>
+    | { target?: TimedLine; subject?: CachedLine; original: string; zh: string; busy: boolean } {
     const v = this.video,
       time = v.currentTime
     const hit = this.hooks.cached?.covered(time)
-    if (hit) {
+    if (hit && (!this.hooks.startupSeconds || this.live)) {
       this.wait.finish()
       if (this.live) this.live.tick()
       if (!this.queue.length && !this.busy && this.cursor < hit.end)
@@ -238,23 +286,57 @@ export class Ahead {
       if (!v.ended && !v.paused && this.live.resumeFrom !== undefined) void this.pump()
       return line
     }
+    // Move across contiguous cache hits only. A later hit cannot bridge a missing line.
+    if (!this.queue.length && !this.busy) {
+      const span = this.hooks.cached?.covered(this.cursor)
+      if (span && span.end > this.cursor) this.cursor = this.covered = span.end
+    }
     const more = !v.ended && (!Number.isFinite(v.duration) || this.covered < v.duration - 0.06)
     if (more && (!v.paused || this.wait.holding) && this.covered - time < 12) void this.pump()
     const line = this.lines.find((l) => l.start <= time && time < l.end)
     // covered stops at the first untranslated utterance, not at the end
     // of the downloaded audio. Wait at that boundary, including mid-video.
     const lead = this.queue.length ? 0.1 * v.playbackRate : 0
-    if (more && !line && time + lead >= this.covered) {
+    const stage = this.translating ? 'translate' : this.queue.length ? 'recognize' : 'audio'
+    if (this.target !== undefined) {
+      const until = Math.min(this.target, Number.isFinite(v.duration) ? v.duration : Infinity)
+      const needsCheck = (c: CachedLine) =>
+        c.end > time && c.start < until && this.hooks.pending?.(c)
+      const cached = this.hooks.cached?.lines
+      const original = cached?.find((c) => c.originalOnly && c.end > time && c.start < until)
+      if (!this.wait.holding) this.target = undefined
+      else if (original && this.hooks.supplement) {
+        this.wait.progress('translate')
+        this.hooks.supplement(original)
+      } else if (this.lines.some(needsCheck) || cached?.some(needsCheck))
+        this.wait.progress('review')
+      else if (this.covered + 0.002 < until && more) this.wait.progress(stage)
+      else {
+        this.target = undefined
+        this.stalledAt = undefined
+        this.wait.finish()
+      }
+      if (this.target !== undefined) return { original: '', zh: '', busy: true }
+    }
+    if (line && this.hooks.pending?.(line)) {
+      const key = 'ahead-review:' + line.start
+      if (this.wait.holding) {
+        this.wait.bindStartup(key)
+        this.wait.progress('review')
+      } else this.wait.begin(key, 'review')
+    } else if (more && !line && time + lead >= this.covered) {
       // Loading a block refines covered from a cursor to an exact onset.
-      // Keep the same hold across that change, even after skip or timeout.
+      // Keep the same hold across that change, even after a manual skip.
       this.stalledAt ??= time
-      this.wait.begin('ahead:' + this.stalledAt)
+      if (this.wait.holding) this.wait.progress(stage)
+      else this.wait.begin('ahead:' + this.stalledAt, stage)
     } else {
       this.stalledAt = undefined
       this.wait.finish()
     }
     return {
       target: line,
+      subject: line,
       original: line?.text || '',
       zh: line?.zh || '',
       busy: this.busy,

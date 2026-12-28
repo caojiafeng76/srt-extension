@@ -286,12 +286,12 @@ section {
 #intervalRow[hidden] + input {
   margin-left: auto;
 }
-#contextHint {
+#biliHint, #contextHint {
   margin: 0 0 4px;
   font-size: 11px;
 }
 #context,
-#asr,
+#bili, #avoid, #asr,
 #sync {
   accent-color: #226e6f;
   cursor: pointer;
@@ -420,6 +420,14 @@ footer {
   }
 }
 
+#tutorialPanel { border-top:1px solid #dce3e2; padding:6px 0; font-size:12px }
+#tutorial {margin-left:auto; flex:none; color:#175a5c}
+#tutorialState, #translationResult {font-weight:400; color:#236b65}
+#translationResult:empty {display:none}
+.sentence {gap:8px;margin-top:5px}
+#preview {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400;color:#415c62;flex:1;min-width:0}
+#retranslate {flex:none;padding:4px 8px;border-radius:6px;color:#175a5c;background:#e5f2f0;font-weight:600}
+#retranslate:disabled {color:#788987;background:#eff3f2;cursor:default}
 #vision {
   border-block: 1px solid #dce3e2;
   padding: 6px 0;

@@ -93,7 +93,8 @@ async function execute(m: Command) {
     return {}
   const expires = Date.now() + lifetime
   await transaction((store) => {
-    for (const { start, end, text, zh, cues } of m.lines) {
+    for (const { start, end, text, zh, cues, originalOnly, upgrade, replace, terms } of m.lines) {
+      const partial = m.id.startsWith('bili:') && originalOnly === true && !zh && !!text && !cues
       if (
         !Number.isFinite(start) ||
         !Number.isFinite(end) ||
@@ -101,13 +102,49 @@ async function execute(m: Command) {
         end <= start ||
         typeof text !== 'string' ||
         typeof zh !== 'string' ||
-        (!zh && text)
+        (!zh && text && !partial)
       )
         continue
+      if (replace) {
+        // A legacy row can own several screens. Store the edit on its parent so
+        // both neighbouring translations and the original expiry survive replay.
+        const find = store.openCursor(IDBKeyRange.bound(prefix, [...prefix, start]), 'prev')
+        find.onsuccess = () => {
+          const cursor = find.result
+          const old = cursor?.value as StoredLine | undefined
+          if (!cursor || !old || !zh || old.expires <= Date.now() || old.end < end) return
+          if (old.start === start && old.end === end && old.text === text)
+            cursor.update({ ...old, zh, terms })
+          else if (old.start < start || old.end > end) {
+            const revisions = (old.revisions ?? []).filter((r) => r.start !== start)
+            revisions.push({ start, end, text, zh, terms })
+            cursor.update({ ...old, revisions })
+          }
+        }
+        continue
+      }
       // An overlapping tab completing later must not renew the first write.
       const request = store.get([...prefix, start])
       request.onsuccess = () => {
         const old = request.result
+        if (upgrade) {
+          if (
+            old?.originalOnly &&
+            old.expires > Date.now() &&
+            old.text === text &&
+            old.end === end &&
+            zh
+          )
+            store.put({ ...old, originalOnly: false, terms, zh })
+          return
+        }
+        if (old?.expires > Date.now() && m.id.startsWith('bili:')) {
+          if ((old.zh && !zh) || (old.text && !text)) return
+          if (old.originalOnly && zh && old.end === end) {
+            store.put({ ...old, originalOnly: false, text, zh })
+            return
+          }
+        }
         if (
           old?.expires > Date.now() &&
           old.end === end &&
@@ -115,7 +152,18 @@ async function execute(m: Command) {
           JSON.stringify(old.cues) === JSON.stringify(cues)
         )
           return
-        store.put({ video: m.id, source: m.source, start, end, text, zh, cues, expires })
+        store.put({
+          video: m.id,
+          source: m.source,
+          start,
+          end,
+          text,
+          zh,
+          cues,
+          terms,
+          expires,
+          ...(partial ? { originalOnly: true } : {}),
+        })
       }
     }
   })

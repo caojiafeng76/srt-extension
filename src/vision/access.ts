@@ -1,3 +1,4 @@
+import { playbackId, biliPermission } from '../sites'
 import { service, openAIPermission, type Model } from '../providers'
 import { Budget, limit, usage, hour } from './budget'
 import { validate, type Analysis } from './review'
@@ -7,7 +8,8 @@ const { local, session } = chrome.storage
 const budget = new Budget(local)
 const work = new Map<number, { token: string; controller: AbortController }>()
 const once = (tab: number) => 'visionOnce:' + tab
-const saved = (provider: string) => 'visionGrant:' + provider
+const saved = (provider: string, id?: string) =>
+  'visionGrant:' + (id?.startsWith('bili:') ? 'bili:' : '') + provider
 export function stopVision(tab: number, token?: string) {
   const current = work.get(tab)
   if (current && (!token || token === current.token)) {
@@ -23,7 +25,7 @@ export function forgetVideo(tab: number) {
   void session.remove(once(tab))
 }
 export async function authorization(tab: number, m: any) {
-  const field = saved(m.provider)
+  const field = saved(m.provider, m.id)
   const [p, s] = await Promise.all([
     local.get([field, 'visionLimit', 'visionUsage']),
     session.get(once(tab)),
@@ -44,9 +46,9 @@ async function checkPage(tab: number, m: any, token?: string) {
   const url = new URL(t.url || 'about:blank')
   if (
     !t.active ||
-    url.origin !== 'https://www.youtube.com' ||
-    url.pathname !== '/watch' ||
-    url.searchParams.get('v') !== m.id
+    !m.id ||
+    playbackId(url.href) !== m.id ||
+    (m.id.startsWith('bili:') && !(await chrome.permissions.contains(biliPermission)))
   )
     throw Error('stale')
   const info = await chrome.tabs.sendMessage(tab, { type: 'visionCheck', token }, { frameId: 0 })
@@ -61,7 +63,7 @@ export async function configure(m: any, sender: chrome.runtime.MessageSender) {
   const { provider, model, key } = service(p)
   if (m.provider !== provider || m.model !== model) throw Error('stale')
   if (m.scope === 'off') {
-    await local.remove(saved(provider))
+    await local.remove(saved(provider, m.id))
     if (m.tab) await session.remove(once(m.tab))
     return {}
   }
@@ -70,16 +72,19 @@ export async function configure(m: any, sender: chrome.runtime.MessageSender) {
   await checkPage(m.tab, m)
   const grant = crypto.randomUUID()
   if (m.scope === 'once')
-    await session.set({ [once(m.tab)]: { grant, instance: m.instance, provider } })
+    await session.set({
+      [once(m.tab)]: { grant, instance: m.instance, provider, site: saved(provider, m.id) },
+    })
   else if (m.scope === 'always') {
     const all = await session.get(null)
     await session.remove(
       Object.keys(all).filter(
         (k) =>
-          k.startsWith('visionOnce:') && (all[k] as { provider?: string })?.provider === provider,
+          k.startsWith('visionOnce:') &&
+          ((all[k] as any)?.site ?? saved((all[k] as any)?.provider)) === saved(provider, m.id),
       ),
     )
-    await local.set({ [saved(provider)]: grant })
+    await local.set({ [saved(provider, m.id)]: grant })
   } else throw Error('format')
   return {}
 }

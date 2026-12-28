@@ -96,7 +96,21 @@ export async function openAITranslation(
   key: string,
   signal: AbortSignal,
   kind: keyof typeof formats = 'subtitles',
+  tutorial = false,
 ): Promise<string | undefined> {
+  const base = formats[kind]
+  const schema = base.schema
+  const output = tutorial
+    ? {
+        ...base,
+        name: 'technical_' + base.name,
+        schema: {
+          ...schema,
+          required: [...schema.required, 'terms'],
+          properties: { ...schema.properties, terms: pairs('source', 'target') },
+        },
+      }
+    : base
   const response = await fetch(openAIOrigin + '/v1/responses', {
     method: 'POST',
     credentials: 'omit',
@@ -109,7 +123,7 @@ export async function openAITranslation(
       input,
       store: false,
       reasoning: { effort: model === luna ? 'none' : 'low' },
-      text: { format: formats[kind] },
+      text: { format: output },
       max_output_tokens: 3500,
     }),
   }).catch(() => {
