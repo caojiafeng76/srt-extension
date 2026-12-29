@@ -1,3 +1,4 @@
+import { RateError } from './schedule'
 import { luna, openAIOrigin, type sol } from './providers'
 
 const format = {
@@ -45,7 +46,22 @@ const formats = {
     schema: {
       ...format.schema,
       required: ['groups', 'corrections'],
-      properties: { ...format.schema.properties, corrections: pairs('from', 'to') },
+      properties: {
+        ...format.schema.properties,
+        corrections: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['id', 'from', 'to'],
+            properties: {
+              id: { type: 'integer' },
+              from: { type: 'string' },
+              to: { type: 'string' },
+            },
+          },
+        },
+      },
     },
   },
   summary: {
@@ -129,7 +145,11 @@ export async function openAITranslation(
   }).catch(() => {
     throw Error('network')
   })
-  if (!response.ok) throw Error(await openAIError(response))
+  if (!response.ok) {
+    const code = await openAIError(response)
+    if (code === 'rate') throw new RateError(response)
+    throw Error(code)
+  }
   const data = await response.json().catch(() => null)
   if (data?.status !== 'completed' || !Array.isArray(data.output)) return
   const texts: string[] = []

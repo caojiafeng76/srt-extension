@@ -1,6 +1,7 @@
+import { Lead } from './schedule'
 import { encodePCM, mono16, sampleRate, Segmenter, maxBufferSeconds } from './audio'
 import type { CachedLine } from './cache'
-import { Speech, speechCues, translateSpeech, type Hooks } from './speech'
+import { Speech, speechCues, translateSpeech, transientSpeechError, type Hooks } from './speech'
 import type { SubtitleWait } from './wait'
 
 export interface TimedLine extends CachedLine {
@@ -45,6 +46,9 @@ export class Ahead {
   private covered: number
   private busy = false
   private translating = false
+  private lead = new Lead()
+  private original: CachedLine[] = []
+  private tail: ReturnType<Speech['takeScreens']> = []
   private closed = false
   private lines: TimedLine[] = []
   private queue: ReturnType<typeof splitAhead> = []
@@ -182,6 +186,7 @@ export class Ahead {
       return segments
     })
     if (this.live) {
+      this.tail = this.live.takeScreens()
       this.completed += this.live.count
       this.live.close()
       this.live = undefined
@@ -221,11 +226,14 @@ export class Ahead {
           this.covered = this.queue[0]?.start ?? this.cursor
           return
         }
-        if (reply.error) return this.hooks.error(reply.error)
-        if (!reply.text) this.hooks.save?.({ start, end, text: '', zh: '' }, started)
-        if (reply.text && end > this.video.currentTime) {
+        if (reply.error) {
+          if (!transientSpeechError(reply.error)) return this.hooks.error(reply.error)
+          this.hooks.notice?.(reply.error)
+        } else if (!reply.text) this.hooks.save?.({ start, end, text: '', zh: '' }, started)
+        if (reply.text) {
           const cues = speechCues({ start, end, text: reply.text }, pcm)
           const before = this.lines.slice(-2).filter((c) => c.epoch === epoch && start - c.end < 12)
+          this.original = cues.map((c) => ({ ...c, zh: '' }))
           this.translating = true
           const result = await translateSpeech(cues, before, this.lang, (batch) => {
             if (!this.active() || context?.epoch !== epoch)
@@ -242,8 +250,18 @@ export class Ahead {
           if (this.preparing && (result.error === 'stale' || context?.epoch !== epoch))
             return this.hooks.error('recheck')
           if (result.error !== 'stale' && context?.epoch === epoch) {
-            if (!result.lines) return this.hooks.error(result.error)
-            if (end > this.video.currentTime) {
+            if (!result.lines) {
+              if (!transientSpeechError(result.error)) return this.hooks.error(result.error)
+              this.hooks.notice?.(result.error)
+              this.lines.push(...this.original.map((c) => ({ ...c, epoch })))
+              this.queue.shift()
+              this.covered = this.queue[0]?.start ?? this.cursor
+              return
+            }
+            this.lead.sample((Date.now() - started) / 1000)
+            if (end <= this.video.currentTime) {
+              for (const line of result.lines) this.hooks.save?.(line, started)
+            } else {
               // Keep all upcoming sentences, even in a single dense audio block.
               this.lines = this.lines.filter(
                 (l, i) => i >= this.lines.length - 2 || l.end > this.video.currentTime,
@@ -264,6 +282,7 @@ export class Ahead {
     } catch {
       if (this.active()) this.hooks.error('network')
     } finally {
+      this.original = []
       this.translating = false
       this.busy = false
     }
@@ -271,6 +290,7 @@ export class Ahead {
   tick():
     | ReturnType<Speech['tick']>
     | { target?: TimedLine; subject?: CachedLine; original: string; zh: string; busy: boolean } {
+    this.wait.expire()
     const v = this.video,
       time = v.currentTime
     const hit = this.hooks.cached?.covered(time)
@@ -292,25 +312,46 @@ export class Ahead {
       if (span && span.end > this.cursor) this.cursor = this.covered = span.end
     }
     const more = !v.ended && (!Number.isFinite(v.duration) || this.covered < v.duration - 0.06)
-    if (more && (!v.paused || this.wait.holding) && this.covered - time < 12) void this.pump()
+    if (
+      more &&
+      (!v.paused || this.wait.holding) &&
+      this.covered - time < this.lead.seconds(v.playbackRate, true)
+    )
+      void this.pump()
     const line = this.lines.find((l) => l.start <= time && time < l.end)
     // covered stops at the first untranslated utterance, not at the end
     // of the downloaded audio. Wait at that boundary, including mid-video.
     const lead = this.queue.length ? 0.1 * v.playbackRate : 0
     const stage = this.translating ? 'translate' : this.queue.length ? 'recognize' : 'audio'
+    if (line || hit) this.tail = []
+    while (this.tail[0]?.until <= performance.now()) this.tail.shift()
+    if (this.tail.length) {
+      const target = this.tail[0]
+      return {
+        target,
+        subject: target.line,
+        original: target.original,
+        zh: target.line?.zh ?? target.zh,
+        busy: this.busy,
+      }
+    }
     if (this.target !== undefined) {
       const until = Math.min(this.target, Number.isFinite(v.duration) ? v.duration : Infinity)
       const needsCheck = (c: CachedLine) =>
         c.end > time && c.start < until && this.hooks.pending?.(c)
       const cached = this.hooks.cached?.lines
-      const original = cached?.find((c) => c.originalOnly && c.end > time && c.start < until)
+      const original = cached?.find((c) => c.originalOnly && c.end > time && c.start <= time)
       if (!this.wait.holding) this.target = undefined
       else if (original && this.hooks.supplement) {
         this.wait.progress('translate')
         this.hooks.supplement(original)
-      } else if (this.lines.some(needsCheck) || cached?.some(needsCheck))
+      } else if (
+        (line && needsCheck(line)) ||
+        cached?.some((c) => c.start <= time && needsCheck(c))
+      )
         this.wait.progress('review')
-      else if (this.covered + 0.002 < until && more) this.wait.progress(stage)
+      else if (!line && !this.hooks.cached?.at(time)?.zh && this.covered + 0.002 < until && more)
+        this.wait.progress(stage)
       else {
         this.target = undefined
         this.stalledAt = undefined
@@ -319,7 +360,7 @@ export class Ahead {
       if (this.target !== undefined) return { original: '', zh: '', busy: true }
     }
     if (line && this.hooks.pending?.(line)) {
-      const key = 'ahead-review:' + line.start
+      const key = this.stalledAt == null ? 'ahead-review:' + line.start : 'ahead:' + this.stalledAt
       if (this.wait.holding) {
         this.wait.bindStartup(key)
         this.wait.progress('review')
@@ -337,7 +378,10 @@ export class Ahead {
     return {
       target: line,
       subject: line,
-      original: line?.text || '',
+      original:
+        line?.text ||
+        (this.wait.timedOut && this.original.find((c) => c.start <= time && time < c.end)?.text) ||
+        '',
       zh: line?.zh || '',
       busy: this.busy,
     }

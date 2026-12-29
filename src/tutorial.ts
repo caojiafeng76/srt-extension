@@ -101,23 +101,49 @@ export class Tutorial {
     this.rendered = undefined
     this.first.clear()
   }
-  get hints() {
-    return [...this.known.values()].slice(-16)
+  clearTerms() {
+    this.known.clear()
+  }
+  // Prefer exact hits rather than the last entries inserted. Keep a few
+  // unattested names for ASR, where a misspelling won't match literally.
+  select(text: string, summary: Term[], speech = false, includeLearned = true) {
+    const candidates = new Map(summary.map((t) => [t.source.toLowerCase(), t]))
+    if (includeLearned) for (const [key, pair] of this.known) candidates.set(key, pair)
+    const hits = [...candidates.values()]
+      .filter((t) => contains(text, t.source))
+      .sort((a, b) => b.source.length - a.source.length)
+    const selected = hits.slice(0, speech ? 12 : 16)
+    const used = new Set(selected.map((t) => t.source.toLowerCase()))
+    for (const t of [...summary, ...hits]) {
+      if (selected.length === 16) break
+      const key = t.source.toLowerCase()
+      if (!used.has(key)) {
+        selected.push(candidates.get(key)!)
+        used.add(key)
+      }
+    }
+    return selected
   }
   learn(terms: Term[] = []) {
     for (const pair of terms) {
       const key = pair.source.toLowerCase()
-      if (!this.known.has(key) && this.known.size < 256) this.known.set(key, pair)
+      this.known.delete(key)
+      if (this.known.size >= 256) this.known.delete(this.known.keys().next().value!)
+      this.known.set(key, pair)
     }
   }
-  inconsistent(text: string, zh: string, terms: Term[] = []) {
-    for (const { source, target } of this.hints) {
-      if (!zh.includes(target) && contains(text, source)) return true
-    }
-    return terms.some(({ source, target }) => {
-      const old = this.known.get(source.toLowerCase())
-      return old && old.target !== target && !zh.includes(old.target) && contains(text, source)
-    })
+  conflicts(text: string, zh: string, { source, target }: Term) {
+    return !zh.includes(target) && contains(text, source)
+  }
+  reconcile(text: string, result: Translated) {
+    // An accepted revision can invalidate a hint even if the model did not
+    // supply a replacement glossary entry.
+    for (const [key, pair] of this.known)
+      if (this.conflicts(text, result.zh, pair)) this.known.delete(key)
+    this.learn(result.terms)
+  }
+  inconsistent(text: string, zh: string) {
+    return [...this.known.values()].some((term) => this.conflicts(text, zh, term))
   }
   display(key: object, text: string, line: Translated, visible: boolean) {
     if (!this.active || !visible || !line.zh) return line.zh
@@ -159,58 +185,4 @@ export class Tutorial {
   }
 }
 
-function literals(text: string) {
-  return (
-    text.match(
-      /(?:(?<!\w)--?[\w-]+|[A-Za-z_$][\w$]*(?:\.[\w$]+)+(?:\(\))?|\b[a-z]+[A-Z][\w$]*|\b\w+_\w+|[`][^`\n]+[`]|!==?|===?|>>|<<|>=|<=|<\w+\s*\/>|\b\d+(?:\.\d+)?%?)/g,
-    ) ?? []
-  )
-}
-const opposites = [
-  [/\b(?:add|insert|append)\b/i, /删除|移除|覆盖/],
-  [/\b(?:remove|delete)\b/i, /添加|插入/],
-  [/\b(?:enable|turn on)\b/i, /禁用|关闭/],
-  [/\b(?:disable|turn off)\b/i, /启用|开启/],
-  [/\b(?:increase|increment)\b/i, /减少|递减/],
-  [/\b(?:decrease|decrement)\b/i, /增加|递增/],
-  [/\b(?:push)\b/i, /拉取/],
-  [/\bpull\b/i, /推送/],
-] as const
-export function suspicious(text: string, zh: string) {
-  const negative = /\b(?:no|not|never|without|cannot|avoid|unless|[a-z]+n['’]t)\b/i.test(text)
-  if (negative && !/[不勿别没无禁未免非莫]/.test(zh)) return true
-  if (
-    !negative &&
-    /\b(?:set|enable|disable|open|delete|add|remove|push|pull|install|use|run)\b/i.test(text) &&
-    /不要|请勿|切勿|不能|禁止/.test(zh)
-  )
-    return true
-  if (/\bIS\s+NULL\b/i.test(text) && /不为空|非空|IS\s+NOT\s+NULL/i.test(zh)) return true
-  if (/\bIS\s+NOT\s+NULL\b/i.test(text) && /IS\s+NULL/i.test(zh)) return true
-  if (text.includes('>>') && /覆盖/.test(zh)) return true
-  for (const [, name] of text.matchAll(
-    /\b(?:set|reset|increment|decrement)\s+([a-zA-Z_$][\w$]*)\s+(?:to|by|=)\s*[-\d]/gi,
-  )) {
-    if (!zh.includes(name)) return true
-  }
-  for (const [, unit] of text.matchAll(
-    /\d\s*(ms|seconds?|milliseconds?|MB|KB|GB|px|minutes?)\b/gi,
-  )) {
-    const alias: Record<string, string> = {
-      ms: '毫秒',
-      millisecond: '毫秒',
-      second: '秒',
-      px: '像素',
-      minute: '分钟',
-      mb: '兆字节',
-      kb: '千字节',
-      gb: '吉字节',
-    }
-    const key = unit.toLowerCase().replace(/(second|minute)s$/, '$1')
-    if (!zh.toLowerCase().includes(key) && !zh.includes(alias[key])) return true
-  }
-  if (opposites.some(([src, dst]) => src.test(text) && dst.test(zh))) return true
-  if (literals(text).some((t) => !zh.includes(t.replaceAll('`', '')))) return true
-  const nums = (s: string) => s.match(/\d+(?:\.\d+)?%?/g)?.join(',') || ''
-  return nums(text) !== nums(zh)
-}
+export { suspicious } from './quality'

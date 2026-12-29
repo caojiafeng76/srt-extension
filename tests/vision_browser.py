@@ -83,6 +83,7 @@ with sync_playwright() as pw, TemporaryDirectory(ignore_cleanup_errors=True) as 
         # An action popup doesn't take over the active tab. Emulate just that part.
         popup.add_init_script("if(location.protocol==='chrome-extension:')chrome.tabs.query=async()=>[{id:"+str(tab_id)+"}]")
         popup.goto(sw.url.replace('background.js','popup.html'))
+        popup.click('#visionTools summary')
         tab.bring_to_front()
         popup.set_default_timeout(5000)
         def click(name):

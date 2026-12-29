@@ -12,7 +12,11 @@ const files = [
   'preload.js',
   'biliPreload.js',
   'popup.js',
+  'settings.css',
   'popup.css',
+  'coast.svg',
+  'options.js',
+  'options.html',
   'popup.html',
 ]
 await Bun.write(

@@ -4,185 +4,88 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>双幕 · 字幕设置</title>
+    <link rel="stylesheet" href="settings.css" />
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
-    <header>
-      <img width="32" height="32" src="32.png" alt="" />
-      <h1>双幕</h1>
-      <span>YouTube · B 站字幕</span
-      ><label class="switch">自动翻译<input type="checkbox" id="auto" checked /></label>
+    <header class="bar">
+      <div class="brand"><img width="32" height="32" src="32.png" alt="" />双幕</div>
+      <button id="toggle" hidden>关闭本片翻译</button>
     </header>
+    <div class="now"><i></i><span id="status">正在读取视频…</span></div>
     <main>
-      <div class="poster">
-        <svg class="scene" aria-hidden="true" viewBox="0 0 800 390" preserveAspectRatio="xMidYMid slice">
-          <defs>
-            <linearGradient id="cc-sky" x2="0" y2="1">
-              <stop stop-color="#406c8d" />
-              <stop offset=".28" stop-color="#e9ac91" />
-              <stop offset=".5" stop-color="#ffe4ae" />
-              <stop offset="1" stop-color="#f8d4ac" />
-            </linearGradient>
-            <linearGradient id="cc-sea" x2=".18" y2="1">
-              <stop stop-color="#70a3ac" />
-              <stop offset=".4" stop-color="#3e778b" />
-              <stop offset="1" stop-color="#102c46" />
-            </linearGradient>
-            <radialGradient id="cc-sun">
-              <stop stop-color="#fff6ca" stop-opacity=".96" />
-              <stop offset="1" stop-color="#ffe897" stop-opacity="0" />
-            </radialGradient>
-          </defs>
-          <path fill="url(#cc-sky)" d="M0 0H800V390H0Z" />
-          <circle cx="558" cy="115" r="134" fill="url(#cc-sun)" />
-          <circle cx="558" cy="115" r="32" fill="#fff7d7" />
-          <path
-            fill="#fcd8b5"
-            opacity=".61"
-            d="M0 72L93 65l12 5 86 3-50 2L0 76M313 87l71-11 70 8 41 3M551 49l86-10 58 4 105-3v9M624 117l92-9 84 5v7"
-          />
-          <path
-            fill="#9a8692"
-            d="M0 148L90 99l73 11 36-12 80 12 78 30 37-5 69 18 61 8 110-9 61-26 105 7v95H0Z"
-          />
-          <path
-            fill="#646d83"
-            d="M0 77L58 98l39-8 68 28 62 12 49 21 71 5 62 20 118 15-527 26ZM800 89l-85 34-36 27-90 27-26 21 237 10Z"
-          />
-          <path fill="url(#cc-sea)" d="M0 187H800V390H0Z" />
-          <path
-            fill="#36536a"
-            d="M0 107l66 14 50 30 97 21 13 6 81 7 34 7-341 17ZM800 123l-71 23-24 28-78 18 173 8Z"
-          />
-          <path
-            fill="#1a394d"
-            d="M0 142l79 23 32 27 62 11 21 14-69 3-65-6-60 2ZM800 158l-57 26-28 10-37 8 122 8"
-          />
-          <path
-            fill="#ffe4ac"
-            opacity=".78"
-            d="M525 188h62l-15 3-37 1 43 3-46 2-21-2 33-2ZM527 201l73-1-11 3-74 1ZM506 211l65-4 30 2-67 4ZM526 219l62-2 34 4-86 1ZM483 229l89-3 29 3-88 4ZM529 244l86-4-2 4-81 4Z"
-          />
-          <g fill="none" stroke="#dfddcc" opacity=".54" stroke-width="1.5">
-            <path
-              d="M68 247h156m-55-19h152m-19-19h112m-47-10h62m163 21h85m-102 17h135M40 256h70m100 7h133m215 12h160M362 225h61m-48 19h58m46 8h42"
-            />
-          </g>
-          <g transform="translate(220 101)">
-            <path
-              fill="#2c3e50"
-              d="M-15 77l6-7 2-38V11H8v21l3 39 9 8ZM-12 10L0 0l11 10ZM-13 22h26v4h-26Z"
-            />
-            <path fill="#ffe8b9" d="M-4 12h9v9h-9Z" />
-            <path fill="#ecd2b2" d="M-7 28h10l2 44H-9Z" />
-            <path fill="#ce6045" d="M-8 39h17v9H-8Z" />
-            <path fill="#2b4857" d="M-68 87l41-16 33-3 29 11 26 1 14 12-119 2Z" />
-          </g>
-          <g fill="none" stroke="#394151" stroke-width="2.2" stroke-linecap="round">
-            <path d="M350 69q8 0 12 7 4-8 13-8m-48 18q6 0 9 4 4-5 8-5m50-30q5 0 7 4 4-5 8-5" />
-          </g>
-          <path
-            fill="#102d40"
-            d="M0 249l64 23 39 37 62-3 85 49 150 35H0ZM800 225l-39 37-30 4-31 31-62 18-8 40-122 35h292Z"
-          />
-        </svg>
-        <div id="sample">
-          <span class="cn">我很期待见到你。</span
-          ><span class="en">I’m looking forward to seeing you.</span>
-        </div>
-      </div>
       <div class="modes" role="group" aria-label="字幕模式">
         <button data-mode="zh" aria-pressed="true">中文在上</button
         ><button data-mode="original" aria-pressed="false">原文在上</button
         ><button data-mode="only" aria-pressed="false">仅中文</button>
       </div>
-      <div class="fonts" role="group" aria-label="字幕字号与颜色">
-        <div class="bar">
-          字号与颜色<button id="resetFonts" type="button">恢复默认字号</button
-          ><button id="resetColors" type="button">恢复默认颜色</button>
-        </div>
-        <div class="font-row">
-          <label for="zhRange">中文</label>
-          <input type="range" id="zhRange" aria-label="中文字号" />
-          <label class="pixels"><input type="number" id="zhSize" aria-label="中文字号数值" />px</label>
-          <div class="color-field">
-            <input
-              type="color"
-              id="zhColor"
-              value="#719ea0"
-              aria-label="选择中文颜色"
-              title="选择中文颜色"
-            />
-            <input
-              type="text"
-              id="zhHex"
-              aria-label="中文颜色十六进制值"
-              spellcheck="false"
-              autocomplete="off"
-              pattern="#?[a-fA-F0-9]{6}"
-            />
+
+      <div class="quick">
+        <div class="style-row">
+          <strong>译文</strong>
+
+          <div class="size">
+            <input id="zhRange" type="range" aria-label="译文字号" /><label
+              ><input type="number" id="zhSize" aria-label="译文字号数值" />px</label
+            >
           </div>
+          <div class="color"><input type="color" id="zhColor" aria-label="译文颜色" /></div>
         </div>
-        <div class="font-row">
-          <label for="originalRange">英文</label>
-          <input type="range" id="originalRange" aria-label="英文原文字号" />
-          <label class="pixels"
-            ><input type="number" id="originalSize" aria-label="英文原文字号数值" />px</label
-          >
-          <div class="color-field">
-            <input
-              type="color"
-              id="originalColor"
-              value="#f2f6fa"
-              aria-label="选择英文颜色"
-              title="选择英文颜色"
-            />
-            <input
-              type="text"
-              id="originalHex"
-              aria-label="英文颜色十六进制值"
-              spellcheck="false"
-              autocomplete="off"
-              pattern="#?[a-fA-F0-9]{6}"
-            />
+        <div class="style-row">
+          <strong>原文</strong>
+
+          <div class="size">
+            <input id="originalRange" type="range" aria-label="原文字号" /><label
+              ><input type="number" id="originalSize" aria-label="原文字号数值" />px</label
+            >
           </div>
+          <div class="color"><input type="color" id="originalColor" aria-label="原文颜色" /></div>
         </div>
       </div>
-      <section>
-        <label class="speech-switch">启用 B 站普通视频<input id="bili" type="checkbox" /></label>
-        <small id="biliHint">首次开启需授权。无原文或仅有中文字幕时会上传音频，语种不明时会试识别一次，可能计费。</small>
-        <label class="speech-switch" id="avoidRow" hidden>本片硬字幕避让 · 仅原文上移，暂停翻译<input id="avoid" type="checkbox" /></label>
-        <label class="speech-switch"
-          >等待字幕同步（点击播放可跳过）<input id="sync" type="checkbox" checked
-        /></label>
-        <label class="speech-switch"
-          >缺少原字幕时自动识别语音<input id="asr" type="checkbox" checked
-        /></label>
-        <div class="context-row">
-          <label for="context">上下文感知</label>
-          <label id="intervalRow">更新间隔
-            <select id="contextMinutes">
-              <option value="1">1 分钟</option>
-              <option value="3" selected>3 分钟</option>
-              <option value="5">5 分钟</option>
-            </select>
-          </label>
-          <input id="context" type="checkbox" aria-describedby="contextHint" checked />
-        </div>
-        <small id="contextHint">将标题和部分字幕或转写发给服务商，可能额外计费。</small>
+      <label id="trackRow" class="bar" hidden>当前字幕轨<select id="track"></select></label>
+      <label id="avoidRow" class="bar" hidden
+        >本片硬字幕避让<input type="checkbox" id="avoid"
+      /></label>
+      <small class="avoid-hint">仅上移原文，暂停翻译。</small>
+      <details id="videoTools" hidden>
+        <summary>当前视频<span id="details"></span></summary>
+        <section id="cacheControls">
+          <div class="bar">
+            <button id="cacheWhole" aria-describedby="cacheHint" disabled>缓存整片</button
+            ><button id="clearVideo" disabled>清除本片缓存</button>
+          </div>
+          <small id="cacheHint"></small>
+          <div id="cacheProgress" hidden>
+            <progress id="cacheMeter" aria-label="已翻译字幕比例"></progress>
+            <span id="cacheState" role="status"></span>
+          </div>
+        </section>
         <div id="tutorialPanel" hidden>
           <div class="bar">
             <label for="tutorial">技术教程模式</label><small id="tutorialState"></small>
-            <select id="tutorial"><option value="auto">自动</option><option value="on">开启</option><option value="off">关闭</option></select>
+            <select id="tutorial">
+              <option value="auto">自动</option>
+              <option value="on">开启</option>
+              <option value="off">关闭</option>
+            </select>
           </div>
           <small>首次显示中英术语，可疑句由 AI 校对，可能额外计费。</small>
-          <div class="bar sentence"><span id="preview"></span><button type="button" id="retranslate" disabled>重译当前句</button></div>
+          <div class="bar sentence">
+            <span id="preview"></span
+            ><button type="button" id="retranslate" disabled>重译当前句</button>
+          </div>
           <small role="status" id="translationResult"></small>
         </div>
+      </details>
+      <details id="visionTools">
+        <summary>AI 画面理解<span id="visionState" role="status"></span></summary>
         <div id="vision">
-          <div class="bar"><b>AI 画面理解</b><span id="visionModel"></span><button id="visionAction" disabled>开启</button></div>
-          <small id="visionState" role="status"></small>
-          <div class="bar"><label for="visionLimit">用量</label>
+          <div class="bar">
+            <span id="visionModel"></span><button id="visionAction" disabled>开启</button>
+          </div>
+
+          <div class="bar">
+            <label for="visionLimit">用量</label>
             <select id="visionLimit">
               <option value="360">精细 · 360 张</option>
               <option value="180">均衡 · 180 张</option>
@@ -191,60 +94,36 @@
             <span id="visionUsage"></span>
           </div>
           <div id="visionConsent" hidden>
-            <p>双幕会把部分视频画面和相关字幕或语音转写发送给 <strong id="visionRecipient"></strong>，用于理解场景和校对字幕。画面可能包含私人信息，分析会额外计费。</p>
+            <p>
+              双幕会把部分视频画面和相关字幕或语音转写发送给
+              <strong id="visionRecipient"></strong
+              >，用于理解场景和校对字幕。画面可能包含私人信息，分析会额外计费。
+            </p>
             <p>记住授权后，本站的其他视频和标签页也可向这家服务商发图。可随时关闭。</p>
-            <div class="bar"><button id="visionOnce">仅当前视频</button><button id="visionRemember">记住服务商授权</button><button id="visionCancel">取消</button></div>
+            <div class="bar">
+              <button id="visionOnce">仅当前视频</button
+              ><button id="visionRemember">记住服务商授权</button
+              ><button id="visionCancel">取消</button>
+            </div>
           </div>
         </div>
-        <div class="now">
-          <i></i><b id="status">打开 YouTube 或已启用的 B 站普通视频</b><button id="toggle" hidden>关闭</button>
-        </div>
-        <label id="trackRow" hidden>原字幕<select id="track"></select></label>
-        <small id="details"></small>
-      </section>
-      <form>
-        <div class="services">
-          <label>服务商
-            <select id="provider" disabled>
-              <option value="deepseek">DeepSeek</option>
-              <option value="openai">OpenAI</option>
-            </select>
-          </label>
-          <label id="modelRow" hidden>翻译模型
-            <select id="model">
-              <option value="gpt-6-luna">GPT-6 Luna</option>
-              <option value="gpt-6.2-sol">GPT-6.2 Sol</option>
-            </select>
-          </label>
-        </div>
-        <button id="grant" type="button" hidden>授权访问 OpenAI 接口</button>
-        <div class="bar">
-          <label id="keyLabel" for="key">DeepSeek API Key</label
-          ><button type="button" id="remove" hidden>删除密钥</button>
-        </div>
-        <div class="row">
-          <input
-            id="key"
-            type="password"
-            autocomplete="off"
-            spellcheck="false"
-            placeholder="输入 sk- 开头的密钥"
-            required
-          /><button id="save">保存</button>
-        </div>
-        <p>密钥在本机未加密保存。启用后，字幕与上下文发往 <span id="destination">DeepSeek</span>，按用量计费。缺少原字幕时默认分段上传视频音频，另按时长计费，可在上方关闭。</p>
-      </form>
-      <div class="cache bar">
-        <span>字幕缓存 · 本地保留 7 天</span>
-        <button id="clearVideo" disabled>清除当前视频</button>
-        <button id="clear">清除全部缓存</button>
-      </div>
-      <footer>
-        <a id="getKey" href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener noreferrer"
-          >获取密钥 ↗</a
-        ><a href="https://github.com/caojiafeng76/srt-extension/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私政策</a><span role="status" id="result"></span>
-      </footer>
+      </details>
     </main>
+    <div id="result" role="status"></div>
+    <button class="primary" id="openOptions">
+      完整设置
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        aria-hidden="true"
+      >
+        <path d="M6 18 18 6M7 6h11v11" />
+      </svg>
+    </button>
     <script src="popup.js"></script>
   </body>
 </html>

@@ -29,7 +29,6 @@ type Chunk = {
 export interface Hooks {
   context?: VideoContext
   originalOnly?: () => boolean
-  pauseAtLimit?: boolean
   startupSeconds?: number
   supplement?: (line: CachedLine) => void
   cached?: AudioTimeline
@@ -38,8 +37,14 @@ export interface Hooks {
   save?: (line: CachedLine, started: number) => void
   valid: () => boolean
   request: (payload: object) => Promise<any>
+  notice?: (code: string) => void
   error: (code: string) => void
 }
+// A failed chunk is not a reason to stop listening to the whole video.
+export function transientSpeechError(code: string) {
+  return ['rate', 'network', 'format', 'speechFormat', 'refused'].includes(code)
+}
+
 // Translate the sentences together, with
 // exactly one reply per sentence, while retaining the normal request limit.
 export async function translateSpeech(
@@ -61,6 +66,7 @@ export async function translateSpeech(
       lines.push({
         ...cue,
         text: applyNameEdits(cue.text, edits),
+        ...(edits?.length ? { rawText: cue.text } : {}),
         zh,
         ...(terms?.length ? { terms } : {}),
       })
@@ -110,6 +116,7 @@ export class Speech {
   private closed = false
   private pending = ''
   private screens: Screen[] = []
+  private reviewStarted?: number
   private reviewing?: Screen
   private rate = 0
   private framesAt = 0
@@ -118,9 +125,8 @@ export class Speech {
   private lastId = 0
   private skippedThrough = 0
   private cacheOnlyThrough = 0
-  private holdReady = false
-  private reviewAt?: number
-  private reviewHold = false
+  private readyLine?: CachedLine
+  private expiredThrough = 0
   private clearOnVoice = false
   private waiting?: Chunk
   private lastEnd: number
@@ -136,7 +142,11 @@ export class Speech {
   }
   // When buffered audio becomes available, only re-read the unfinished tail.
   get resumeFrom() {
-    return this.busy || this.waiting || this.screens.length ? undefined : this.lastEnd
+    return this.busy || this.waiting || this.queue.length ? undefined : this.lastEnd
+  }
+  // Keep showing the last live sentence as buffered decoding resumes.
+  takeScreens() {
+    return this.screens.splice(0)
   }
   private active() {
     return !this.closed && this.hooks.valid()
@@ -251,19 +261,31 @@ export class Speech {
       end: this.lastEnd,
     }
     this.clearOnVoice = !!this.wait && reason === 'pause'
-    if (this.wait && (reason === 'silence' || (this.hooks.pauseAtLimit && reason === 'limit'))) {
+    if (this.wait && reason === 'silence') {
       // Pause at capture time. A late response must never pause a later scene.
       if (
         this.wait.begin(
-          'speech:' + chunk.id,
+          'speech:' + chunk.start,
           this.hooks.originalOnly?.() ? 'original' : 'recognize',
-          () => {
+          (reason) => {
             this.waiting = undefined
-            this.reviewing = undefined
-            this.skippedThrough = chunk.id
-            this.holdReady = false
-            this.reviewAt = undefined
-            this.screens = []
+            this.readyLine = undefined
+            if (this.reviewStarted !== undefined) {
+              // Review time must not consume a sentence's visible time.
+              const elapsed = performance.now() - this.reviewStarted
+              for (const screen of this.screens) screen.until += elapsed
+              this.reviewStarted = undefined
+            }
+            if (reason === 'skip') {
+              this.reviewing = undefined
+              this.pending = ''
+              this.skippedThrough = chunk.id
+              this.screens = []
+            } else if (reason === 'timeout') {
+              this.expiredThrough = chunk.id
+              if (this.reviewing && this.reviewing.start === chunk.start)
+                this.pending = this.reviewing.original
+            }
             this.framesAt = performance.now()
           },
         )
@@ -282,28 +304,32 @@ export class Speech {
   private canDisplay(chunk: Chunk) {
     return (
       chunk.id > this.cacheOnlyThrough &&
+      (chunk.id > this.expiredThrough || (chunk.id === this.lastId && !this.split.voiced)) &&
       (chunk === this.waiting || this.video.currentTime - chunk.end < 6 * this.video.playbackRate)
     )
   }
   private show(lines: CachedLine[], chunk: Chunk, review?: Screen) {
     this.count += lines.length
-    for (const line of lines) this.hooks.save?.(line, chunk.started)
+    for (const line of lines)
+      if (line.zh || this.hooks.originalOnly?.()) this.hooks.save?.(line, chunk.started)
     if (lines.some((l) => l.zh)) this.hooks.check?.(lines, chunk.started)
     if (!this.canDisplay(chunk)) return
     if (this.waiting === chunk) {
-      this.holdReady = true
-      if (this.hooks.pending?.(lines[0])) this.wait?.progress('review')
-      else this.wait?.reading()
+      this.readyLine = lines[0]
+      if (this.hooks.pending?.(lines[0])) {
+        this.reviewStarted = performance.now()
+        this.wait?.progress('review')
+      }
     }
     const now = performance.now()
     // Preserve pending sentences during a hold. During playback, bound the
     // reading backlog when several requests finish in quick succession.
     this.screens = this.screens.filter((s) => s.until > now)
-    if (!this.waiting && this.screens.length) {
+    if (this.screens.length) {
       const remaining = this.screens.at(-1)!.until - now
-      if (remaining > 3000) {
+      if (remaining > 1000) {
         for (const screen of this.screens)
-          screen.until = now + ((screen.until - now) * 3000) / remaining
+          screen.until = now + ((screen.until - now) * 1000) / remaining
       }
     }
     let until = this.screens.at(-1)?.until ?? now
@@ -318,6 +344,7 @@ export class Speech {
       return Object.assign(target, { original: text, zh, until, line: lines[i] })
     })
     this.screens.push(...next)
+    if (this.waiting === chunk && !this.hooks.pending?.(lines[0])) this.wait?.finish()
   }
   private async pump() {
     if (this.busy || !this.active()) return
@@ -346,14 +373,16 @@ export class Speech {
           if (this.waiting === chunk) this.wait?.finish()
           continue
         }
-        if (response.error) return this.hooks.error(response.error)
+        if (response.error) {
+          if (!transientSpeechError(response.error)) return this.hooks.error(response.error)
+          if (this.waiting === chunk) this.wait?.finish()
+          this.hooks.notice?.(response.error)
+          continue
+        }
         const text: string = response.text
         if (!text) {
           this.hooks.save?.({ start, end, text: '', zh: '' }, chunk.started)
-          if (this.waiting === chunk) {
-            if (this.screens.length) this.holdReady = true
-            else this.wait?.finish()
-          }
+          if (this.waiting === chunk) this.wait?.finish()
           continue
         }
         const cues = speechCues({ text, start, end }, pcm)
@@ -365,7 +394,8 @@ export class Speech {
           continue
         }
         const first = cues[0]
-        if (!this.wait && this.canDisplay(chunk)) this.pending = first.text
+        if ((!this.wait || chunk.id === this.expiredThrough) && this.canDisplay(chunk))
+          this.pending = first.text
         if (
           this.historyEpoch !== epoch ||
           (this.history.length && start - this.history.at(-1)!.end > 5)
@@ -402,7 +432,16 @@ export class Speech {
           if (this.waiting === chunk) this.wait?.finish()
           continue
         }
-        if (!result.lines) return this.hooks.error(result.error)
+        if (!result.lines) {
+          if (!transientSpeechError(result.error)) return this.hooks.error(result.error)
+          this.pending = ''
+          this.show(
+            cues.map((c) => ({ ...c, zh: '', originalOnly: true })),
+            chunk,
+          )
+          this.hooks.notice?.(result.error)
+          continue
+        }
         this.pending = ''
         this.show(result.lines, chunk, review)
         for (const line of result.lines) context?.record(line)
@@ -417,6 +456,7 @@ export class Speech {
     }
   }
   tick(): { target?: Screen; subject?: CachedLine; original: string; zh: string; busy: boolean } {
+    this.wait?.expire()
     const v = this.video
     if (this.hooks.cached?.covered(v.currentTime)) {
       this.finishGap(v.currentTime)
@@ -429,7 +469,7 @@ export class Speech {
         this.enqueue(this.split.flush(), 'end')
         this.release()
       }
-    } else if (this.waiting || this.reviewHold) {
+    } else if (this.waiting) {
       // A sync hold must not flush the segmenter or disconnect the track.
       this.framesAt = performance.now()
       this.pausedAt = 0
@@ -447,27 +487,13 @@ export class Speech {
       }
     }
     const now = performance.now()
-    if (this.reviewAt !== undefined) {
-      const elapsed = now - this.reviewAt
-      for (const screen of this.screens) screen.until += elapsed
-      this.reviewAt = undefined
-    }
-    if (this.screens.length && (this.waiting || !v.paused || v.ended)) {
+    if (this.waiting && this.readyLine && !this.hooks.pending?.(this.readyLine)) this.wait?.finish()
+    if (!v.paused || v.ended) {
       while (this.screens[0]?.until <= now) this.screens.shift()
-      if (this.holdReady && !this.screens.length) this.wait?.finish()
     }
+    if (this.pending && this.wait && this.split.voiced) this.pending = ''
     const shown = this.screens[0]
     const line = shown?.line
-    const pending = line && this.hooks.pending?.(line)
-    if (pending && this.wait) {
-      if (this.waiting) this.wait.progress('review')
-      else if (!this.reviewHold)
-        this.reviewHold = this.wait.begin('live-review:' + line.start, 'review', () => {
-          this.reviewHold = false
-        })
-      if (this.wait.holding) this.reviewAt = now
-    } else if (this.reviewHold) this.wait?.finish()
-    else if (this.waiting && this.holdReady && shown) this.wait?.reading()
     if (line) shown.zh = line.zh
     return {
       ...(shown || this.reviewing ? { target: shown ?? this.reviewing } : {}),

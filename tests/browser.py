@@ -59,16 +59,21 @@ mock="""() => {
     const groups=[]
     for(const row of rows){
       if(row.text==='I’m looking')continue
-      groups.push({first:row.text==='forward to seeing you.'?row.id-1:row.id,last:row.id,zh:row.text==='forward to seeing you.'?'我很期待见到你。':'模拟翻译 '+row.id})
+      groups.push({first:row.text==='forward to seeing you.'?row.id-1:row.id,last:row.id,zh:row.text==='forward to seeing you.'?'我很期待见到你。':'模拟翻译 '+(row.text.match(/^Spoken line ([0-9]+)$/)?.[1]??row.id)})
     }
     await new Promise(r=>setTimeout(r,self.delay??150))
+    if(rows[0]?.text==='Wait 20 seconds.'){
+      const manual=(openai?b.instructions:b.messages[0].content).includes('重新翻译这一句')
+      groups[0].zh=manual?'请等 20 秒。':rows[0].draft?'等待 20 秒。':'等待 20 毫秒。'
+      if(rows[0].draft && self.holdReview)await new Promise(resolve=>self.finishReview=resolve)
+    }
     const result={groups}
     if(rows[0]?.text.includes('closure')){
       result.terms=[{source:'closure',target:'闭包'}]
       const manual=(openai?b.instructions:b.messages[0].content).includes('重新翻译这一句')
       for(const [i,g] of groups.entries()){
         g.zh=rows[i].text.startsWith('A closure')?'闭包捕获变量。':
-          rows[i].draft?'不要把闭包中的 count 设为 0。':manual?'闭包会保留 count。':'把闭包中的 count 设为 0。'
+          rows[i].draft?'不要把闭包中的 count 设为 0。':manual?'闭包中请勿将 count 设置为 0。':'把闭包中的 count 设为 0。'
       }
     }
     if(self.termTest && input.context?.terms.some(t=>t.source==='PyTorch') && rows[0].text==='We use pie torch.'){
@@ -90,19 +95,23 @@ with sync_playwright() as p:
     sw.evaluate(mock)
     ext=sw.url.split('/')[2]
     tab=ctx.pages[0]
-    popup=ctx.new_page()
-    popup.goto("chrome-extension://"+ext+"/popup.html")
-    popup.locator('#zhRange[min="10"]').wait_for(state='visible',timeout=8000)
-    popup.locator("#key").fill("sk-simulation-only")
-    popup.locator("#save").click()
-    popup.locator('#remove').wait_for(state='visible',timeout=8000)
-    assert popup.locator('#sample span').evaluate_all('els=>els.map(e=>getComputedStyle(e).fontSize)')==['20px','16px']
-    popup.locator("body").screenshot(path=str(root/'.work/popup.png'))
+    options=ctx.new_page()
+    options.goto("chrome-extension://"+ext+"/options.html")
+    def settings_panel(name):
+        options.locator('[data-panel='+name+']').click()
+    options.locator('#zhRange[min="10"]').wait_for(state='visible',timeout=8000)
+    settings_panel('translation')
+    options.locator("#key").fill("sk-simulation-only")
+    options.locator("#save").click()
+    options.locator('#remove').wait_for(state='visible',timeout=8000)
+    assert options.locator('#sample span').evaluate_all('els=>els.map(e=>getComputedStyle(e).fontSize)')==['20px','16px']
+    settings_panel('appearance')
+    options.locator("body").screenshot(path=str(root/'.work/options.png'))
     tab.bring_to_front()
     tab.on("pageerror",lambda e: print('extension error',str(e)[:140]) if 'chrome-extension://' in str(e.stack) else None)
     # Read the actual extension IDB from its own origin.
     def saved(surface=None):
-        return (surface or popup).evaluate("""async()=>{const db=await new Promise(resolve=>{
+        return (surface or options).evaluate("""async()=>{const db=await new Promise(resolve=>{
             const req=indexedDB.open('shuangmu-subtitles'); req.onsuccess=()=>resolve(req.result)})
             return new Promise(resolve=>{
               const req=db.transaction('lines').objectStore('lines').getAll()
@@ -110,7 +119,7 @@ with sync_playwright() as p:
             })
         }""")
     def clear_cache(vid=None):
-        result=popup.evaluate("id=>chrome.runtime.sendMessage(id?{type:'cacheClear',id}:{type:'cacheClear'})",vid)
+        result=options.evaluate("id=>chrome.runtime.sendMessage(id?{type:'cacheClear',id}:{type:'cacheClear'})",vid)
         assert result=={},result
     def info():
         return sw.evaluate("""async ()=>{let [t]=await chrome.tabs.query({url:'https://www.youtube.com/*'});return await chrome.tabs.sendMessage(t.id,{type:'info'}).catch(()=>null)}""")
@@ -228,7 +237,8 @@ with sync_playwright() as p:
                 'onTap':{'innertubeCommand':{'watchEndpoint':endpoint}},
                 'item':{'timelineItemViewModel':{'contentItems':[item]}}}})
         ctx.route('https://www.youtube.com/youtubei/v1/get_panel',panel)
-        assert popup.locator('#context').is_checked() and popup.input_value('#contextMinutes')=='3'
+        assert options.locator('#context').is_checked() and options.input_value('#contextMinutes')=='3'
+        assert options.locator('#smartReview').is_checked()
         sw.evaluate('self.holdSummary=true')
         assert load(sample)=='ready'
         assert sw.evaluate('self.translations[0].context.title')=='Sample Lesson'
@@ -238,6 +248,11 @@ with sync_playwright() as p:
         zh=tab.locator('.sm-layer .zh')
         assert zh.text_content()=='我很期待见到你。'
         assert tab.locator('.sm-layer .orig').text_content()=='I’m looking forward to seeing you.'
+        options.select_option('#originalFamily','Georgia')
+        options.select_option('#zhFamily','KaiTi')
+        tab.wait_for_function('''()=>{const root=document.querySelector('.sm-layer').shadowRoot
+         return getComputedStyle(root.querySelector('.orig')).fontFamily.includes('Georgia') &&
+           getComputedStyle(root.querySelector('.zh')).fontFamily.includes('KaiTi')}''')
         def subtitle_sizes():
             return [tab.locator('.sm-layer .'+cls).evaluate('e=>parseFloat(getComputedStyle(e).fontSize)') for cls in ('zh','orig')]
         assert subtitle_sizes()==[20,16]
@@ -247,10 +262,10 @@ with sync_playwright() as p:
                 if subtitle_sizes()==[cn,en]: break
                 tab.wait_for_timeout(50)
             assert subtitle_sizes()==[cn,en]
-            assert popup.locator('#sample span').evaluate_all('els=>els.map(e=>parseFloat(getComputedStyle(e).fontSize))')==[cn,en]
+            assert options.locator('#sample span').evaluate_all('els=>els.map(e=>parseFloat(getComputedStyle(e).fontSize))')==[cn,en]
             for prefix,sz in [('zh',cn),('original',en)]:
                 for suffix in ('Range','Size'):
-                    assert popup.locator('#'+prefix+suffix).input_value()==str(sz)
+                    assert options.locator('#'+prefix+suffix).input_value()==str(sz)
         def check_colors(cn,en):
             expected=[f"rgb({int(c[1:3],16)}, {int(c[3:5],16)}, {int(c[5:7],16)})" for c in (cn,en)]
             for _ in range(30):
@@ -258,44 +273,47 @@ with sync_playwright() as p:
                 if actual==expected:break
                 tab.wait_for_timeout(50)
             assert actual==expected,actual
-            assert popup.locator('#sample span').evaluate_all('els=>els.map(e=>getComputedStyle(e).color)')==expected
+            assert options.locator('#sample span').evaluate_all('els=>els.map(e=>getComputedStyle(e).color)')==expected
             for prefix,color in [('zh',cn),('original',en)]:
                 for suffix in ('Color','Hex'):
-                    assert popup.locator('#'+prefix+suffix).input_value()==color
+                    assert options.locator('#'+prefix+suffix).input_value()==color
         check_colors('#719ea0','#f2f6fa')
-        popup.locator('#zhHex').fill('FFC100')
-        popup.locator('#zhHex').press('Enter')
+        options.locator('#zhHex').fill('FFC100')
+        options.locator('#zhHex').press('Enter')
         check_colors('#ffc100','#f2f6fa')
-        popup.locator('#originalColor').fill('#abcdee')
+        options.locator('#originalColor').fill('#abcdee')
         check_colors('#ffc100','#abcdee')
-        popup.locator('#originalHex').fill('#abc')
-        popup.locator('#originalHex').press('Enter')
+        options.locator('#originalHex').fill('#abc')
+        options.locator('#originalHex').press('Enter')
         check_colors('#ffc100','#abcdee')
-        popup.locator('#zhSize').fill('23')
+        options.locator('#zhSize').fill('23')
         check_sizes(23,16)
-        popup.locator('#originalRange').press('ArrowLeft')
+        options.locator('#originalRange').press('ArrowLeft')
         check_sizes(23,15)
-        popup.locator('#originalSize').fill('99')
-        popup.locator('#originalSize').press('Enter')
+        options.locator('#originalSize').fill('99')
+        options.locator('#originalSize').press('Enter')
         check_sizes(23,15)
-        popup.reload()
-        popup.locator('#remove').wait_for(state='visible')
+        options.reload()
+        options.locator('#zhRange[min="10"]').wait_for()
         check_sizes(23,15)
         for mode in ('original','only','zh'):
-            popup.locator('[data-mode='+mode+']').click()
+            options.locator('[data-mode='+mode+']').click()
             tab.wait_for_timeout(220)
             check_colors('#ffc100','#abcdee')
             assert subtitle_sizes()==[23,15]
             assert tab.locator('.sm-layer .orig').is_visible()==(mode!='only')
             assert zh.evaluate("e=>e.parentElement.firstChild.className")==('orig' if mode=='original' else 'zh')
-        popup.locator('#resetColors').click()
+        options.click('#reset summary')
+        options.locator('#resetColors').click()
         check_colors('#719ea0','#f2f6fa')
         check_sizes(23,15)
-        popup.locator('#zhColor').fill('#aabbcc')
-        popup.locator('#originalHex').fill('#ffffff')
-        popup.locator('#resetFonts').click()
+        options.locator('#zhColor').fill('#aabbcc')
+        options.locator('#originalHex').fill('#ffffff')
+        options.click('#reset summary')
+        options.locator('#resetFonts').click()
         check_colors('#aabbcc','#ffffff')
         check_sizes(20,16)
+        assert options.input_value('#originalFamily')=='Georgia' and options.input_value('#zhFamily')=='KaiTi'
         assert sw.evaluate('self.calls')==1
         for t,expected in [(13,'MISSING'),(1201,'模拟翻译 3'),(11,'我很期待见到你。')]:
             tab.evaluate("t=>{video.dataset.time=t;video.dispatchEvent(new Event('seeking'));video.dispatchEvent(new Event('seeked'))}",t)
@@ -307,8 +325,9 @@ with sync_playwright() as p:
         tab.locator('.sm-translate').click()
         assert wait_status()=='ready' and sw.evaluate('self.calls')==2
         assert load('YYYYYYYYYYY')=='chinese'
-        assert popup.locator('#asr').is_checked()
-        popup.locator('#asr').uncheck()
+        settings_panel('playback')
+        assert options.locator('#asr').is_checked()
+        options.locator('#asr').uncheck()
         assert load('NNNNNNNNNNN')=='none'
         assert sw.evaluate('self.calls')==2 and sw.evaluate('self.asrCalls')==0
         sw.evaluate('self.delay=1250')
@@ -326,8 +345,9 @@ with sync_playwright() as p:
         tab.wait_for_timeout(1000)
         assert zh.text_content()=='模拟翻译 3'
         assert sw.evaluate('self.calls')==4
-        popup.locator('#zhRange').press('ArrowDown')
-        popup.locator('#originalSize').fill('18')
+        settings_panel('appearance')
+        options.locator('#zhRange').press('ArrowDown')
+        options.locator('#originalSize').fill('18')
         check_sizes(19,18)
         tab.evaluate("()=>movie.requestFullscreen()")
         assert zh.is_visible()
@@ -344,20 +364,21 @@ with sync_playwright() as p:
         for vid in ['PPPPPPPPPP1','PPPPPPPPPP2']:
             assert load(vid)=='ready' and info()['source']=='转写文稿'
             assert tab.locator('.sm-layer .orig').text_content()=='How are you?'
-        popup.locator('#asr').check()
+        settings_panel('playback')
+        options.locator('#asr').check()
         assert sw.evaluate('self.asrCalls')==0 and sw.evaluate('self.calls')==6
         # Use a real HTMLMediaElement and decoded PCM, not the fixture playback clock.
         tab.goto('https://www.youtube.com/watch?v=NNNNNNNNNNN',wait_until='domcontentloaded')
         assert wait_status()=='speaking'
         assert tab.locator('.sm-layer .orig').text_content()=='Spoken line 1'
-        assert zh.text_content()=='模拟翻译 0'
+        assert zh.text_content()=='模拟翻译 1'
         assert sw.evaluate('self.asrCalls')==1
         assert sw.evaluate('self.hints[0].prompt') is None
-        assert tab.evaluate('video.paused && stops.length===2'),tab.evaluate('stops')
+        assert tab.evaluate('!video.paused && stops.length===2'),tab.evaluate('stops')
         sw.evaluate('self.asrDelay=2400')
         tab.wait_for_function('stops.length===2 && stops[1].ms>0',timeout=4500)
-        assert 1000<=tab.evaluate('stops[1].ms')<6100
-        assert not zh.is_visible()
+        assert 0<tab.evaluate('stops[1].ms')<5000
+        assert zh.is_visible()
         for _ in range(55):
             if sw.evaluate('self.asrCalls')==2:break
             tab.wait_for_timeout(100)
@@ -371,13 +392,13 @@ with sync_playwright() as p:
         sw.evaluate('self.asrDelay=100')
         assert wait_status()=='speaking'
         assert tab.locator('.sm-layer .orig').text_content()=='Spoken line 3'
-        popup.locator('#asr').uncheck()
+        options.locator('#asr').uncheck()
         assert wait_status()=='none'
         tab.wait_for_timeout(2500)
         assert sw.evaluate('self.asrCalls')==3 and not zh.is_visible()
         # Keep ad audio out. If captions arrive after listening starts, recheck before uploading.
         tab.evaluate("movie.classList.add('ad-showing')")
-        popup.locator('#asr').check()
+        options.locator('#asr').check()
         tab.wait_for_timeout(2700)
         assert sw.evaluate('self.asrCalls')==3
         tab.evaluate("movie.classList.remove('ad-showing')")
@@ -391,15 +412,15 @@ with sync_playwright() as p:
             tab.wait_for_timeout(100)
         assert info()['source']=='字幕轨'
         assert sw.evaluate('self.asrCalls')==3
-        assert popup.locator('#sync').is_checked()
+        assert options.locator('#sync').is_checked()
         for variant,delay in [('1',950),('2',7600),('3',1800),('4',1000)]:
             sw.evaluate('ms=>self.delay=ms',delay)
-            if variant=='4':popup.locator('#sync').uncheck()
+            if variant=='4':options.locator('#sync').uncheck()
             tab.goto('https://www.youtube.com/watch?v=SSSSSSSSSS'+variant,wait_until='domcontentloaded')
             if variant=='4':
                 assert wait_status()=='ready'
                 assert not tab.evaluate('video.dataset.stopped')
-                popup.locator('#sync').check()
+                options.locator('#sync').check()
                 break
             for _ in range(80):
                 if (info() or {}).get('status')=='syncing':break
@@ -414,7 +435,7 @@ with sync_playwright() as p:
                 assert tab.evaluate('video.paused')
                 continue
             if variant=='2':
-                tab.wait_for_timeout(6400)
+                tab.wait_for_timeout(3000)
                 assert tab.evaluate('video.paused') and info()['status']=='syncing'
                 panel=tab.locator('.sm-progress')
                 assert panel.is_visible() and '67%' in panel.inner_text()
@@ -424,10 +445,15 @@ with sync_playwright() as p:
                 tab.wait_for_timeout(50)
             held=float(tab.evaluate('video.dataset.wait'))
             print('startup wait ms',held,flush=True)
-            assert (700<held<3000 if variant=='1' else 7500<held)
+            assert (700<held<3000 if variant=='1' else 4900<held<5500)
             assert not tab.evaluate('video.paused')
             assert not tab.locator('.sm-progress').is_visible()
-            assert zh.text_content()=='我很期待见到你。'
+            if variant=='1':
+                assert zh.text_content()=='我很期待见到你。'
+            else:
+                tab.wait_for_timeout(3000)
+                assert not tab.evaluate('video.paused')
+                assert any(row['video'].endswith('SSSSSSSSSS2') for row in saved())
         # Independent pre-read timing test needs a cold audio cache.
         clear_cache('NNNNNNNNNNN')
         sw.evaluate('self.delay=100;self.asrDelay=3000')
@@ -451,37 +477,43 @@ with sync_playwright() as p:
         assert load('BBBBBBBBBBB')=='auth'
         assert load('CCCCCCCCCCC')=='auth'
         assert sw.evaluate('self.calls')==total+1
-        popup.once('dialog',lambda dialog:dialog.accept())
-        popup.locator('#remove').click()
+        settings_panel('translation')
+        options.once('dialog',lambda dialog:dialog.accept())
+        options.locator('#remove').click()
         assert wait_status()=='missing'
         assert load('DDDDDDDDDDD')=='missing' and sw.evaluate('self.calls')==total+1
         assert not sw.evaluate("async()=>!!(await chrome.storage.local.get('key')).key")
         tab.close()
-        popup.locator("#key").fill("sk-simulation-only")
-        popup.locator("#save").click()
-        popup.locator("#remove").wait_for(state='visible')
+        options.locator("#key").fill("sk-simulation-only")
+        options.locator("#save").click()
+        options.locator("#remove").wait_for(state='visible')
+        options.locator('#smartReview').uncheck()
+        options.wait_for_function("async()=>(await chrome.storage.local.get('smartReview')).smartReview===false")
         ctx.close()
         ctx=start()
-        popup=ctx.pages[0]
-        popup.goto("chrome-extension://"+ext+"/popup.html")
-        popup.locator("#remove").wait_for(state='visible',timeout=4000)
-        assert popup.locator("#key").input_value()==''
-        assert popup.locator('#zhSize').input_value()=='19'
-        assert popup.locator('#originalSize').input_value()=='18'
-        assert popup.locator('#zhHex').input_value()=='#aabbcc'
-        assert popup.locator('#originalHex').input_value()=='#ffffff'
-        assert popup.evaluate("async()=>Object.keys(await chrome.storage.session.get(null)).length===0")
+        options=ctx.pages[0]
+        options.goto("chrome-extension://"+ext+"/options.html")
+        settings_panel('translation')
+        options.locator("#remove").wait_for(state='visible',timeout=4000)
+        assert options.locator("#key").input_value()==''
+        assert not options.locator('#smartReview').is_checked()
+        options.locator('#smartReview').check()
+        assert options.locator('#zhSize').input_value()=='19'
+        assert options.locator('#originalSize').input_value()=='18'
+        assert options.locator('#zhHex').input_value()=='#aabbcc'
+        assert options.locator('#originalHex').input_value()=='#ffffff'
+        assert options.evaluate("async()=>Object.keys(await chrome.storage.session.get(null)).length===0")
         print("smoke OK",flush=True)
         allowed="chrome.permissions.contains({origins:['https://api.openai.com/*']})"
-        assert not popup.evaluate(allowed)
-        assert popup.locator('#provider').input_value()=='deepseek'
+        assert not options.evaluate(allowed)
+        assert options.locator('#provider').input_value()=='deepseek'
         # Headless Chromium cannot interact with its native permission dialog.
-        popup.evaluate("chrome.permissions.request=async()=>false")
-        popup.select_option('#provider','openai')
-        popup.locator('#provider:enabled').wait_for()
-        assert popup.input_value('#provider')=='deepseek'
-        assert popup.locator('#result').text_content()=='未授权'
-        assert not popup.evaluate(allowed)
+        options.evaluate("chrome.permissions.request=async()=>false")
+        options.select_option('#provider','openai')
+        options.locator('#provider:enabled').wait_for()
+        assert options.input_value('#provider')=='deepseek'
+        assert options.locator('#result').text_content()=='未授权'
+        assert not options.evaluate(allowed)
         ctx.close()
 
         # Seed a granted origin in an isolated fixture. All behavior checks run
@@ -504,34 +536,35 @@ with sync_playwright() as p:
             finally:
                 manifest.write_bytes(original)
         def open_fixture():
-            global ctx,sw,tab,popup
+            global ctx,sw,tab,options
             ctx=start()
             sw=ctx.service_workers[0] if ctx.service_workers else ctx.wait_for_event('serviceworker')
             sw.evaluate(mock)
             tab=ctx.pages[0]
-            popup=ctx.new_page()
-            popup.goto(sw.url.replace('background.js','popup.html'))
-            popup.locator('#provider:enabled').wait_for()
-            assert popup.evaluate(allowed)
+            options=ctx.new_page()
+            options.goto(sw.url.replace('background.js','options.html'))
+            settings_panel('translation')
+            options.locator('#provider:enabled').wait_for()
+            assert options.evaluate(allowed)
             ctx.route('https://www.youtube.com/watch?*',lambda r:r.fulfill(body=buffered if 'buffer=1' in r.request.url else fixture,content_type='text/html'))
             ctx.route('https://www.youtube.com/api/timedtext*',lambda r:r.fulfill(json=data))
             ctx.route('https://www.youtube.com/test-tone.wav',lambda r:r.fulfill(body=audio.getvalue(),content_type='audio/wav'))
         def switch(provider):
-            popup.select_option('#provider',provider)
-            popup.locator('#provider:enabled').wait_for(timeout=4000)
-            assert popup.input_value('#provider')==provider
+            options.select_option('#provider',provider)
+            options.locator('#provider:enabled').wait_for(timeout=4000)
+            assert options.input_value('#provider')==provider
         def save_key(value):
-            popup.fill('#key',value)
-            popup.click('#save')
-            popup.locator('#remove').wait_for(state='visible',timeout=3000)
+            options.fill('#key',value)
+            options.click('#save')
+            options.locator('#remove').wait_for(state='visible',timeout=3000)
         grant_fixture()
         open_fixture()
         save_key('sk-simulation-only')
         assert load(sample)=='ready'
-        popup.fill('#key','sk-an-unsaved-input')
+        options.fill('#key','sk-an-unsaved-input')
         switch('openai')
-        assert popup.input_value('#key')=='' and popup.locator('#remove').is_hidden()
-        assert popup.input_value('#model')=='gpt-6-luna'
+        assert options.input_value('#key')=='' and options.locator('#remove').is_hidden()
+        assert options.input_value('#model')=='gpt-6-luna'
         assert wait_status()=='ready' and sw.evaluate("self.calls")==1
         assert tab.locator('.sm-layer .zh').text_content()=='我很期待见到你。'
         save_key('sk-test-openai-only')
@@ -541,8 +574,8 @@ with sync_playwright() as p:
         clear_cache(sample)
         assert load(sample)=='ready'
         assert sw.evaluate('[self.calls,self.lastModel,self.asrCalls]')==[2,'gpt-6-luna',0]
-        popup.locator('body').screenshot(path=str(root/'.work/openai-popup.png'))
-        popup.select_option('#model','gpt-6.2-sol')
+        options.locator('body').screenshot(path=str(root/'.work/openai-options.png'))
+        options.select_option('#model','gpt-6.2-sol')
         tab.wait_for_timeout(400)
         assert sw.evaluate('self.calls')==2 and info()['status']=='ready'
         assert load(sample)=='ready'
@@ -550,7 +583,7 @@ with sync_playwright() as p:
         clear_cache(sample)
         assert load(sample)=='ready'
         assert sw.evaluate('[self.calls,self.lastModel]')==[3,'gpt-6.2-sol']
-        popup.select_option('#model','gpt-6-luna')
+        options.select_option('#model','gpt-6-luna')
         assert load(sample)=='ready' and sw.evaluate('self.calls')==3
         tab.locator('.sm-translate').click()
         assert wait_status()=='off'
@@ -559,10 +592,12 @@ with sync_playwright() as p:
         switch('openai')
         assert wait_status()=='off'
         assert load('YYYYYYYYYYY')=='chinese' and sw.evaluate('self.asrCalls')==0
-        popup.locator('#asr').uncheck()
+        settings_panel('playback')
+        options.locator('#asr').uncheck()
         tab.goto('https://www.youtube.com/watch?v=NNNNNNNNNNN')
         assert wait_status()=='none' and sw.evaluate('self.asrCalls')==0
-        popup.locator('#asr').check()
+        options.locator('#asr').check()
+        settings_panel('translation')
         assert wait_status()=='speaking'
         assert sw.evaluate('self.lastModel')=='gpt-6-luna'
         assert 'Sample Lesson' in sw.evaluate('self.hints[0].prompt')
@@ -583,7 +618,7 @@ with sync_playwright() as p:
         tab.evaluate('video.pause()')
         tab.wait_for_timeout(1000)
         audio_calls=sw.evaluate('self.asrCalls')
-        popup.select_option('#model','gpt-6.2-sol')
+        options.select_option('#model','gpt-6.2-sol')
         tab.wait_for_timeout(600)
         assert audio_calls==sw.evaluate('self.asrCalls')
         # Complete an old transcription after switching providers. Its text
@@ -613,18 +648,18 @@ with sync_playwright() as p:
         assert wait_status()=='ready'
         clear_cache('OOOOOOOOOOO')
         assert load('OOOOOOOOOOO')=='auth'
-        assert popup.evaluate("chrome.permissions.remove({origins:['https://api.openai.com/*']})")
+        assert options.evaluate("chrome.permissions.remove({origins:['https://api.openai.com/*']})")
         assert wait_status()=='permission'
-        popup.locator('#grant').wait_for(state='visible')
-        assert not popup.evaluate(allowed)
+        options.locator('#grant').wait_for(state='visible')
+        assert not options.evaluate(allowed)
         before=sw.evaluate('self.calls')
         assert load('VVVVVVVVVVV')=='permission'
         assert sw.evaluate('self.calls')==before
         ctx.close()
         grant_fixture()
         open_fixture()
-        assert popup.input_value('#provider')=='openai' and popup.input_value('#model')=='gpt-6.2-sol'
-        assert popup.input_value('#key')=='' and popup.locator('#remove').is_visible()
+        assert options.input_value('#provider')=='openai' and options.input_value('#model')=='gpt-6.2-sol'
+        assert options.input_value('#key')=='' and options.locator('#remove').is_visible()
         assert load(sample)=='ready' and sw.evaluate('self.calls===0 && self.summaries.length===0')
         print('Reopened profile, cross-provider and keyless cache OK',flush=True)
         clear_cache('NNNNNNNNNNN')
@@ -642,8 +677,8 @@ with sync_playwright() as p:
         assert before==sw.evaluate('[self.calls,self.asrCalls,self.summaries.length]')
         print('Buffered audio replay without additional requests OK',flush=True)
         assert load(sample)=='ready'
-        popup.once('dialog',lambda dialog:dialog.accept())
-        popup.click('#remove')
+        options.once('dialog',lambda dialog:dialog.accept())
+        options.click('#remove')
         assert wait_status()=='ready'
         switch('deepseek')
         assert wait_status()=='ready'
@@ -664,13 +699,13 @@ with sync_playwright() as p:
         assert sw.evaluate('self.summaries.length')==initial+2
         jump(10)
         assert sw.evaluate('self.summaries.length')==initial+2
-        popup.select_option('#contextMinutes','1')
+        options.select_option('#contextMinutes','1')
         tab.wait_for_timeout(300)
         assert sw.evaluate('self.summaries.length')==initial+2
         jump(310)
         assert sw.evaluate('self.summaries.length')==initial+3
-        popup.locator('#context').uncheck()
-        assert popup.locator('#contextMinutes').is_hidden()
+        options.locator('#context').uncheck()
+        assert options.locator('#contextMinutes').is_hidden()
         tab.wait_for_timeout(300)
         jump(550)
         assert sw.evaluate('self.translations.at(-1).context===undefined')
@@ -678,8 +713,8 @@ with sync_playwright() as p:
         print('Context smoke OK',sw.evaluate('({translations:calls,summaries:summaries.length,asr:asrCalls,chars:textSize})'),flush=True)
         ctx.close()
         open_fixture()
-        assert not popup.locator('#context').is_checked()
-        assert popup.input_value('#contextMinutes')=='1'
+        assert not options.locator('#context').is_checked()
+        assert options.input_value('#contextMinutes')=='1'
         assert load('CCCCCCCCCCC')=='ready'
         # The fixture deliberately changed contents after restart.
         assert sw.evaluate('self.summaries.length===0 && self.calls===1 && !self.translations[0].context')
@@ -694,19 +729,23 @@ with sync_playwright() as p:
         assert sw.evaluate('!self.translations.at(-1).previous?.length')
         print('Unchanged timeline reused, updated row translated once',flush=True)
         active=sw.evaluate("async()=>(await chrome.tabs.query({url:'https://www.youtube.com/*'}))[0].id")
-        popup.add_init_script("chrome.tabs.query=async()=>[{id:"+str(active)+"}]")
-        popup.reload()
+        quick=ctx.new_page()
+        quick.add_init_script("chrome.tabs.query=async()=>[{id:"+str(active)+"}]")
+        quick.goto(sw.url.replace('background.js','popup.html'))
+        quick.locator('#videoTools summary').click()
         def click_clear(name):
-            popup.once('dialog',lambda dialog:dialog.accept())
-            popup.locator('#'+name+':enabled').click(timeout=3500)
-            popup.locator('#result',has_text='已清除').wait_for(timeout=3500)
+            surface=quick if name=='clearVideo' else options
+            surface.once('dialog',lambda dialog:dialog.accept())
+            surface.locator('#'+name+':enabled').click(timeout=3500)
+            surface.locator('#result',has_text='已清除').wait_for(timeout=3500)
         before=saved()
         assert any(x['video']=='CCCCCCCCCCC' for x in before)
         assert any(x['video']==sample for x in before)
         click_clear('clearVideo')
         assert saved()==[x for x in before if x['video']!='CCCCCCCCCCC']
         assert tab.locator('.sm-layer .zh').is_visible()
-        popup.reload()
+        quick.close()
+        settings_panel('privacy')
         click_clear('clear')
         assert saved()==[]
         assert sw.evaluate("async()=>!!(await chrome.storage.local.get('key')).key")
@@ -753,10 +792,10 @@ with sync_playwright() as p:
         other.close()
         assert load(sample)=='ready' and sw.evaluate('self.calls')==7
         print('Concurrent writes preserved both sections of the timeline',flush=True)
-        # Simulate an upgrade with an existing key, without opening the popup.
-        popup.close()
+        # Simulate an upgrade with an existing key, without opening the options.
+        options.close()
         tab.goto('about:blank')
-        sw.evaluate("chrome.storage.local.remove(['context','contextMinutes','contextNotified'])")
+        sw.evaluate("chrome.storage.local.remove(['context','contextMinutes','contextNotified','smartReview','reviewNotified'])")
         assert load('UUUUUUUUUUU')=='ready'
         tab.wait_for_timeout(350)
         assert sw.evaluate("self.summaries.length===1 && self.translations.at(-1).context.title==='Sample Lesson'")
@@ -799,6 +838,75 @@ with sync_playwright() as p:
             # The first 12 seconds and the following cue belong to two batches.
             assert sw.evaluate('self.calls')==initial+2
         print('Missing duration, timed word and replay OK',flush=True)
+        ordinary={"events":[{"tStartMs":10000,"dDurationMs":2500,"segs":[{"utf8":"Wait 20 seconds."}]},
+                            {"tStartMs":12500,"dDurationMs":2500,"segs":[{"utf8":"Then leave."}]}]}
+        ctx.route('https://www.youtube.com/api/timedtext?v=RRRRRRR1234*',lambda r:r.fulfill(json=ordinary))
+        initial=sw.evaluate('self.holdReview=true;self.calls')
+        assert load('RRRRRRR1234')=='ready'
+        tab.locator('.sm-layer .zh',has_text='等待 20 毫秒。').wait_for(timeout=4500)
+        for attempt in range(40):
+            if sw.evaluate('!!self.finishReview'):break
+            tab.wait_for_timeout(100)
+        assert tab.locator('.sm-layer aside',has_text='智能翻译校对已开启').is_visible()
+        assert not info()['checking'] and not info()['technical']
+        assert sw.evaluate('self.translations.at(-1).rows[0].reference.after')==['Then leave.']
+        sw.evaluate('self.holdReview=false;self.finishReview()')
+        tab.locator('.sm-layer .zh',has_text='等待 20 秒。').wait_for(timeout=4500)
+        tab.wait_for_timeout(250)
+        assert load('RRRRRRR1234')=='ready'
+        assert tab.locator('.sm-layer .zh').text_content()=='等待 20 秒。'
+        assert sw.evaluate('self.calls')==initial+2
+        print('Ordinary captions, nonblocking review, current line and replay OK',flush=True)
+        # A manual edit in a second tab wins over a late automatic write in the first.
+        def start_review(video):
+            ctx.route('https://www.youtube.com/api/timedtext?v='+video+'*',lambda r:r.fulfill(json=ordinary))
+            sw.evaluate('self.finishReview=null;self.holdReview=true')
+            assert load(video)=='ready'
+            for attempt in range(40):
+                if sw.evaluate('!!self.finishReview'):break
+                tab.wait_for_timeout(100)
+            assert sw.evaluate('!!self.finishReview')
+        video='RRRRRRR1235'
+        start_review(video)
+        other=ctx.new_page()
+        other.goto('https://www.youtube.com/watch?v='+video)
+        other.bring_to_front()
+        manual=sw.evaluate("""async video=>{
+          const [t]=await chrome.tabs.query({active:true,url:'https://www.youtube.com/*'})
+          await chrome.scripting.executeScript({target:{tabId:t.id},func:()=>{
+            Object.defineProperties(document.querySelector('video'),{
+              paused:{value:false},readyState:{value:4},currentTime:{value:10.5}})
+          }})
+          for(let i=0;i<50;i++){
+            await new Promise(r=>setTimeout(r,100))
+            const data=await chrome.tabs.sendMessage(t.id,{type:'info'})
+            if(data?.sentence)return chrome.tabs.sendMessage(t.id,{type:'retranslate',sentence:data.sentence,id:video})
+          }
+        }""", video)
+        assert manual['result']=='done',manual
+        other.close()
+        sw.evaluate('self.holdReview=false;self.finishReview()')
+        tab.wait_for_timeout(400)
+        assert load(video)=='ready'
+        assert tab.locator('.sm-layer .zh').text_content()=='请等 20 秒。'
+        start_review('RRRRRRR1236')
+        config=ctx.new_page()
+        config.goto(sw.url.replace('background.js','options.html'))
+        config.click('[data-panel=translation]')
+        config.locator('#smartReview').uncheck()
+        config.wait_for_function("async()=>(await chrome.storage.local.get('smartReview')).smartReview===false")
+        tab.wait_for_timeout(200)
+        sw.evaluate('self.holdReview=false;self.finishReview()')
+        tab.wait_for_timeout(300)
+        assert tab.locator('.sm-layer .zh').text_content()=='等待 20 毫秒。'
+        initial=sw.evaluate('self.calls')
+        ctx.route('https://www.youtube.com/api/timedtext?v=RRRRRRR1237*',lambda r:r.fulfill(json=ordinary))
+        assert load('RRRRRRR1237')=='ready'
+        config.locator('#smartReview').check()
+        tab.wait_for_timeout(400)
+        assert sw.evaluate('self.calls')==initial+1
+        config.close()
+        print('Cross-tab manual priority, settings, cancelled checks and no backfill OK',flush=True)
         technical={"events":[{"tStartMs":10000,"dDurationMs":2500,"segs":[{"utf8":"A closure captures a variable."}]},
                            {"tStartMs":12500,"dDurationMs":2500,"segs":[{"utf8":"Don't set count to 0 in the closure."}]}]}
         ctx.route('https://www.youtube.com/api/timedtext?v=TTTTTTTTTTT*',lambda r:r.fulfill(json=technical))
@@ -823,6 +931,7 @@ with sync_playwright() as p:
         target_id=sw.evaluate("async()=>(await chrome.tabs.query({url:'https://www.youtube.com/*'}))[0].id")
         action.add_init_script("if(location.protocol==='chrome-extension:')chrome.tabs.query=async()=>[{id:"+str(target_id)+"}]")
         action.goto(sw.url.replace('background.js','popup.html'))
+        action.click('#videoTools summary')
         tab.bring_to_front()
         action.locator('#tutorialState',has_text='已识别为教程').wait_for(timeout=5000)
         assert action.locator('#preview').inner_text()=="Don't set count to 0 in the closure."
@@ -838,7 +947,7 @@ with sync_playwright() as p:
         action.locator('body').screenshot(path=str(root/'.work/tutorial-popup.png'))
         action.close()
         tab.wait_for_timeout(300)
-        assert tab.locator('.sm-layer .zh').text_content()=='闭包会保留 count。'
+        assert tab.locator('.sm-layer .zh').text_content()=='闭包中请勿将 count 设置为 0。'
         assert sw.evaluate('self.calls')==initial+3
         assert next(l['expires'] for l in saved(sw) if l['video']=='TTTTTTTTTTT' and l['start']==12.5)==expiry
         jump(10.5)
@@ -846,7 +955,7 @@ with sync_playwright() as p:
         assert load('TTTTTTTTTTT')=='ready'
         assert tab.locator('.sm-layer .zh').text_content()=='闭包（closure）捕获变量（variable）。'
         jump(13)
-        assert tab.locator('.sm-layer .zh').text_content()=='闭包会保留 count。'
+        assert tab.locator('.sm-layer .zh').text_content()=='闭包中请勿将 count 设置为 0。'
         assert sw.evaluate('self.calls')==initial+3
         print('Technical captions, selective review, retranslation and cached replay OK', flush=True)
     ctx.close()

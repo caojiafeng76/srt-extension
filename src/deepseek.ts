@@ -1,4 +1,5 @@
 import { deepseek } from './providers'
+import { RateError } from './schedule'
 
 export async function deepSeekTranslation(
   prompt: string,
@@ -31,9 +32,20 @@ export async function deepSeekTranslation(
   } catch {
     throw Error('network')
   }
+  if (r.status === 429) throw new RateError(r)
   if (!r.ok)
     throw Error(
-      ({ 401: 'auth', 402: 'funds', 429: 'rate' } as Record<number, string>)[r.status] || 'network',
+      (
+        {
+          400: 'request',
+          401: 'auth',
+          402: 'funds',
+          403: 'model',
+          404: 'model',
+          413: 'request',
+          422: 'request',
+        } as Record<number, string>
+      )[r.status] || 'network',
     )
 
   const answer = (await r.json().catch(() => null))?.choices?.[0]

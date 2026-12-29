@@ -13,10 +13,35 @@ import {
   type Cue,
 } from '../src/core'
 import { translate } from '../src/translation'
-import { readFonts, defaultColors } from '../src/fonts'
+import { CallBudget } from '../src/schedule'
+import { readFonts, defaultColors, defaultFamilies, mergeStyle } from '../src/fonts'
 
 test('升级时保留原字号并使用现有字幕颜色', () => {
-  expect(readFonts({ zh: 23, original: 15 })).toEqual({ zh: 23, original: 15, colors: defaultColors })
+  expect(readFonts({ zh: 23, original: 15 })).toEqual({
+    zh: 23,
+    original: 15,
+    colors: defaultColors,
+    families: defaultFamilies,
+  })
+})
+
+test('分别合并字体、字号和颜色，拒绝异常字体名', () => {
+  const custom = mergeStyle(
+    { zh: 31, families: { original: 'Georgia' } },
+    { families: { zh: '  霞鹜文楷 ' } },
+  )
+  expect(mergeStyle(custom, { original: 24, colors: { zh: '#ffaabb' } })).toEqual({
+    zh: 31,
+    original: 24,
+    colors: { zh: '#ffaabb', original: defaultColors.original },
+    families: { zh: '霞鹜文楷', original: 'Georgia' },
+  })
+  for (const original of [123, ' ', 'x'.repeat(161), 'Arial", serif', 'a\nb']) {
+    expect(readFonts({ families: { zh: 'SimSun', original } }).families).toEqual({
+      zh: 'SimSun',
+      original: 'Arial',
+    })
+  }
 })
 
 test('中英文颜色分别校验，支持省略井号', () => {
@@ -164,8 +189,24 @@ describe('DeepSeek 合约（离线）', () => {
     expect(await translate(batch, 'SECRET', new AbortController().signal)).toEqual(result)
     expect(api).toHaveBeenCalledTimes(3)
   })
+  test('仅余两次调用时，异常结果拆分不能额外请求或返回半批译文', async () => {
+    const api = spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(reply([]))
+      .mockResolvedValueOnce(reply([result[0]]))
+    const budget = new CallBudget(2)
+    await expect(
+      translate(batch, 'SECRET', new AbortController().signal, [], undefined, undefined, false, {
+        beforeCall: () => budget.consume(),
+      }),
+    ).rejects.toThrow('format')
+    expect(api).toHaveBeenCalledTimes(2)
+    expect(budget.calls).toBe(2)
+  })
   for (const [status, code] of [
+    [400, 'request'],
     [401, 'auth'],
+    [403, 'model'],
+    [422, 'request'],
     [402, 'funds'],
     [429, 'rate'],
     [503, 'network'],

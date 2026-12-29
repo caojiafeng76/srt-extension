@@ -1,5 +1,8 @@
+import { Attempts, Lead, maxRechecks } from './schedule'
+import { CaptionWindow, nextCaptionBatch } from './prefetch'
 import { StartupPosition } from './startup'
 import {
+  applyNameEdits,
   choose,
   clean,
   parseJson3,
@@ -17,7 +20,15 @@ import {
 } from './core'
 import { playbackId, biliOrigin } from './sites'
 import { LanguageProbe } from './language'
-import { AudioTimeline, restore, lifetime, type CachedLine, type StoredLine } from './cache'
+import {
+  AudioTimeline,
+  captionBatches,
+  compatibleCues,
+  restore,
+  lifetime,
+  type CachedLine,
+  type StoredLine,
+} from './cache'
 import { VideoContext } from './context'
 import { display } from './display'
 import { defaultFonts, type Fonts } from './fonts'
@@ -25,10 +36,14 @@ import { Speech, type Hooks } from './speech'
 import { Ahead } from './ahead'
 import { Vision, type Target } from './vision/player'
 import { SubtitleWait } from './wait'
-import { Proofreader, spokenSubject, type Subject } from './proofread'
+import { Proofreader, neighbors, spokenSubject, type Subject } from './proofread'
 import type { VideoHints } from './context'
 
 interface Pref {
+  smartCache: boolean
+  smartReview: boolean
+  reviewRevision: string
+  reviewNotified: boolean
   context: boolean
   contextMinutes: number
   notified: boolean
@@ -58,6 +73,10 @@ async function send(message: object) {
 }
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 let pref: Pref = {
+  smartCache: true,
+  smartReview: true,
+  reviewRevision: '',
+  reviewNotified: false,
   context: true,
   contextMinutes: 3,
   notified: false,
@@ -108,9 +127,18 @@ class Playback {
   failed = new Map<number, string>()
   private reportedBatch = -1
   pending = -1
-  fill = true
-  backoff = 0
-  retries = 0
+  private window = new CaptionWindow()
+  private whole = false
+  private replan = false
+  private cacheCleared = false
+  private cacheActivity = { writes: 0, reviews: 0 }
+  private distant = -1
+  private attempts = new Map<number, Attempts>()
+  private flight = new Map<number, string>()
+  private detached?: string
+  private lead = new Lead()
+  private rateUntil = 0
+  private rechecks = 0
   disposed = false
   notice = false
   vision: Vision
@@ -129,11 +157,19 @@ class Playback {
   private checkAt = 0
   private mediaSrc = ''
   private onScreen?: Subject
+  // Current-session transcripts only. Cached speech from another service is not history.
+  private spokenHistory: Cue[] = []
   private proof = new Proofreader(
-    (batch, action, time) =>
-      send({
+    (batch, action, time, background, reviewId) => {
+      if (background && !pref.reviewNotified) {
+        this.ui.reviewNotice()
+        pref.reviewNotified = true
+        void send({ type: 'reviewNotified', id: this.id })
+      }
+      return send({
         type: 'translate',
         [action]: true,
+        reviewId,
         id: this.id,
         token: this.token,
         track: this.audio ? 'audio' : this.selected,
@@ -141,8 +177,9 @@ class Playback {
         batch,
         technical: this.proof.tutorial.active,
         previous: [],
-        context: this.hints(this.context.hints(time, !!this.audio)),
-      }),
+        context: this.hints(this.context.hints(time, !!this.audio), batch),
+      })
+    },
     (line, started) => this.remember([line], started),
     () =>
       this.valid &&
@@ -152,13 +189,41 @@ class Playback {
       !this.ad &&
       !this.video.seeking &&
       Date.now() < this.expires,
+    (item) => (this.audio ? this.speechReference(item) : neighbors(this.cues, item)),
   )
-  private hints(context?: VideoHints): VideoHints | undefined {
-    if (!pref.context || !this.proof.tutorial.active) return context
-    const terms = this.proof.tutorial.hints
+  configureReview() {
+    this.proof.setSmart(pref.smartReview)
+  }
+  private speechReference(item: Cue) {
+    const recent = neighbors(this.spokenHistory, item)
+    if (!this.audio) return recent
+    // For cached transcripts (including Bilibili original-only mode) use the
+    // adjacent source lines, never captions or translations from a different track.
+    const cached = neighbors(this.audio.lines, item)
+    return {
+      before: recent.before.length ? recent.before : cached.before,
+      after: recent.after.length ? recent.after : cached.after,
+    }
+  }
+  private checkSpeech(lines: CachedLine[], started: number) {
+    this.spokenHistory = [...this.spokenHistory, ...lines]
+      .sort((a, b) => a.start - b.start)
+      .slice(-48)
+    void this.proof.check(lines.map(spokenSubject), this.language, started)
+  }
+  private hints(context: VideoHints | undefined, batch: Batch): VideoHints | undefined {
+    if (!pref.context || (!this.proof.tutorial.active && !context)) return context
+    const text = batch.rows.map((row) => row.text).join(' ')
     return {
       ...(context ?? { title: this.title, summary: '' }),
-      terms: [...terms, ...(context?.terms ?? [])].slice(0, 16),
+      terms: this.proof.tutorial
+        .select(text, context?.terms ?? [], !!this.audio, this.proof.tutorial.active)
+        .filter(
+          (t) =>
+            !batch.rows.some(
+              (row) => row.draft && this.proof.tutorial.conflicts(row.text, row.draft, t),
+            ),
+        ),
     }
   }
   private get language() {
@@ -168,6 +233,12 @@ class Playback {
   }
   clearEdits() {
     this.proof.reset()
+  }
+  cleared() {
+    if (this.cues.length) this.cacheCleared = true
+    this.stopWhole()
+    this.stopDistant()
+    this.clearEdits()
   }
   setTutorial(value: string) {
     if (value === 'auto' || value === 'on' || value === 'off') this.proof.tutorial.mode = value
@@ -181,10 +252,9 @@ class Playback {
   }
   private show(item: Subject, shown?: { original: string; zh: string }) {
     const { line } = item
-    const vision =
-      shown && !this.proof.corrected(line) && !this.proof.isPending(line) ? shown : undefined
+    const vision = this.proof.presentation(item, shown)
     const original = vision?.original || item.text
-    const zh = this.wait.holding && this.proof.isPending(line) ? '' : vision?.zh || line.zh
+    const zh = this.proof.isPending(line) ? '' : vision?.zh || line.zh
     if (!this.avoid && item.text && line.zh && pref.keySet)
       this.onScreen = original === item.text ? item : { ...item, displayText: original }
     const translation = this.proof.tutorial.display(
@@ -193,7 +263,18 @@ class Playback {
       { zh, terms: line.terms },
       !document.hidden && !this.avoid,
     )
-    this.ui.render(original, translation, pref.mode, true)
+    this.ui.render(
+      original,
+      translation,
+      pref.mode,
+      true,
+      !translation && (this.wait.timedOut || !line.zh),
+    )
+  }
+  // Reload an inconsistent source without granting another startup pause.
+  private recheckSource() {
+    this.reset(true)
+    if (++this.rechecks > maxRechecks) this.tell('read')
   }
   private async inspect() {
     this.checkAt = performance.now() + 1200
@@ -219,11 +300,61 @@ class Playback {
       this.avoid = false
       this.ui.avoid(false)
       this.invalidateContext()
-      this.reset()
-    }
+      if (meta.error) this.recheckSource()
+      else this.reset()
+    } else if (this.cues.length) this.rechecks = 0
   }
   private get preparing() {
     return this.speech instanceof Ahead && this.speech.preparing
+  }
+  private get smart() {
+    return pref.smartCache && !this.cacheCleared && !this.cacheFailed
+  }
+  private get canCache() {
+    return (
+      this.valid &&
+      this.enabled &&
+      pref.keySet &&
+      !this.avoid &&
+      !this.blocked &&
+      !this.cacheFailed &&
+      !this.cacheCleared &&
+      this.cues.length > this.results.size
+    )
+  }
+  hasCaptionRequest(token: string, captionId: string) {
+    return this.valid && this.token === token && [...this.flight.values()].includes(captionId)
+  }
+  private stopDistant() {
+    const index = this.distant
+    const captionId = this.flight.get(index)
+    if (!captionId) return
+    void send({ type: 'stopCaption', token: this.token, captionId })
+    this.flight.delete(index)
+    if (!this.attempts.get(index)?.retryAt) this.attempts.delete(index)
+    if (this.pending === index) this.pending = -1
+    this.distant = -1
+  }
+  stopWhole() {
+    if (!this.whole) return
+    this.whole = false
+    this.stopDistant()
+    this.replan = true
+  }
+  setWhole(enabled: boolean, token: string) {
+    if (token !== this.token) return
+    if (!enabled) return this.stopWhole()
+    if (!this.canCache || this.whole) return
+    this.whole = true
+    // An explicit second pass may retry missing batches, never finished ones.
+    for (const index of this.failed.keys()) this.attempts.delete(index)
+    this.failed.clear()
+    this.replan = true
+    this.tick()
+  }
+  cacheSetting(enabled: boolean) {
+    if (!this.whole && !enabled) this.stopDistant()
+    this.replan = true
   }
   private async supplement(hit: CachedLine) {
     if (
@@ -238,7 +369,9 @@ class Playback {
     if (pref.sync) this.wait.begin('supplement:' + hit.start, 'translate')
     const token = this.token
     const started = Date.now()
-    const batch = rangeBatch([hit], 0, 1, this.lang || this.probe.lang || 'auto')
+    const batch: Batch = rangeBatch([hit], 0, 1, this.lang || this.probe.lang || 'auto')
+    batch.rows[0].reference = this.speechReference(hit)
+    const epoch = this.context.epoch
     const response = await send({
       type: 'translate',
       id: this.id,
@@ -249,22 +382,28 @@ class Playback {
       previous: [],
       supplement: true,
       technical: this.proof.tutorial.active,
-      context: this.hints(this.context.hints(hit.start, true)),
+      context: this.hints(this.context.hints(hit.start, true), batch),
     })
     if (!this.valid || token !== this.token) return
     this.filling = undefined
-    if (this.avoid) return
+    if (this.avoid || epoch !== this.context.epoch) {
+      this.fillAttempt = undefined
+      return
+    }
     const visible = this.audio?.at(this.video.currentTime) === hit
     const zh = response.groups?.[0]?.zh
     if (!zh) {
       if (visible || this.preparing) this.tell(response.error || 'format')
       return
     }
+    const rawText = hit.text
+    hit.text = applyNameEdits(rawText, response.groups[0].edits)
+    if (hit.text !== rawText) hit.rawText = rawText
     hit.terms = response.groups[0].terms
     hit.zh = zh
     hit.originalOnly = false
-    this.remember([{ ...hit, upgrade: true }], started)
-    void this.proof.check([spokenSubject(hit)], this.language, started)
+    this.remember([{ ...hit, rawText, upgrade: true }], started)
+    this.checkSpeech([hit], started)
     if (visible && !this.preparing && !this.proof.isPending(hit)) this.wait.finish()
   }
   setAvoid(value: boolean) {
@@ -304,11 +443,17 @@ class Playback {
     return (data.lines ?? []) as StoredLine[]
   }
   private remember(lines: CachedLine[], started: number) {
-    if (!this.cacheSource || !lines.length) return
+    if (!this.cacheSource || !lines.length || this.cacheCleared) return
     this.expires = Math.min(this.expires, Date.now() + lifetime)
+    const activity = this.cacheActivity
+    activity.writes++
     void send({ type: 'cacheWrite', id: this.id, source: this.cacheSource, lines, started }).then(
       (reply) => {
-        if (reply.error) this.cacheFailed = true
+        activity.writes--
+        if (reply?.error && this.cacheActivity === activity) {
+          this.cacheFailed = true
+          this.stopWhole()
+        }
       },
     )
   }
@@ -326,8 +471,7 @@ class Playback {
       this.avoid ||
       !pref.context ||
       this.video.seeking ||
-      (this.video.paused && !this.wait.holding) ||
-      this.video.ended
+      (!this.whole && ((this.video.paused && !this.wait.holding) || this.video.ended))
     )
       return
     const answer = await send({
@@ -350,6 +494,8 @@ class Playback {
   configureContext() {
     if (this.context.enabled !== pref.context) {
       this.stopSummary()
+      this.proof.tutorial.clearTerms()
+      this.spokenHistory = []
       this.proof.reset()
     }
     this.context.configure(pref.context, pref.contextMinutes)
@@ -358,6 +504,8 @@ class Playback {
   invalidateContext() {
     this.stopSummary()
     this.context.reset()
+    this.spokenHistory = []
+    this.proof.tutorial.clearTerms()
     this.resultEpoch = new WeakMap()
   }
 
@@ -394,6 +542,7 @@ class Playback {
     )
     void this.vision.configure()
     this.configureContext()
+    this.configureReview()
     this.ui = display(player, () => this.toggle())
     this.ui.setFonts(pref.fonts)
     this.wait = new SubtitleWait(
@@ -439,9 +588,11 @@ class Playback {
     this.speech = undefined
     this.pending = -1
     this.token = crypto.randomUUID()
-    this.fill = true
-    this.retries = 0
-    this.backoff = 0
+    this.distant = -1
+    this.detached = undefined
+    for (const index of this.flight.keys())
+      if (!this.attempts.get(index)?.retryAt) this.attempts.delete(index)
+    this.flight.clear()
   }
   private rewinding?: number
   seek = () => {
@@ -453,19 +604,21 @@ class Playback {
       return
     this.rewinding = undefined
     this.proof.tutorial.leave()
+    this.proof.cancelBackground()
     this.vision.reset()
     // Restoring a saved time fires seeking while the new part is still loading.
     const keep = bili && this.wait.holding && !startup.manual && !this.wait.sourceChanged
     if (!keep) this.wait.reset()
     if (this.audio) this.reset(keep)
-    else if (this.pending >= 0) this.cancel()
+    else if (this.flight.size) this.cancel()
     else {
       this.stopSummary()
       this.proof.display(undefined)
     }
     this.resultEpoch = new WeakMap()
     this.ui.render('', '', pref.mode, this.cues.length > 0 && this.enabled)
-    this.fill = true
+    this.replan = true
+    this.window.start(this.video.currentTime)
   }
   resume = () => {
     this.rewinding = undefined
@@ -479,6 +632,8 @@ class Playback {
     this.status = 'idle'
     this.started = keepWait
     this.cues = []
+    this.spokenHistory = []
+    this.proof.tutorial.clearTerms()
     this.batches = []
     this.owner = []
     this.results.clear()
@@ -486,10 +641,16 @@ class Playback {
     this.audio = undefined
     this.blocked = ''
     this.cacheFailed = false
+    this.cacheCleared = false
+    this.cacheActivity = { writes: 0, reviews: 0 }
+    this.whole = false
+    this.window = new CaptionWindow()
+    this.replan = false
     this.audioTrack = ''
     this.nextAudioCheck = Infinity
     this.expires = Infinity
     this.cacheSource = ''
+    this.attempts.clear()
     this.failed.clear()
     this.reportedBatch = -1
     this.source = ''
@@ -507,6 +668,7 @@ class Playback {
     this.ui.remove()
   }
   toggle(force?: boolean) {
+    this.rechecks = 0
     this.enabled = force ?? !this.enabled
     if (this.enabled && bili && this.probe.attempted && !this.probe.lang)
       this.probe = new LanguageProbe()
@@ -528,15 +690,16 @@ class Playback {
     const hooks: Hooks = {
       context: this.context,
       originalOnly: () => this.avoid,
-      pauseAtLimit: bili,
       startupSeconds: bili ? 6 : undefined,
       supplement: (line) => void this.supplement(line),
       pending: (line) => this.proof.isPending(line),
-      check: (lines, started) =>
-        void this.proof.check(lines.map(spokenSubject), this.language, started),
+      check: (lines, started) => this.checkSpeech(lines, started),
       cached: this.audio,
       save: (line, started) => {
-        if (this.valid && token === this.token) this.remember([line], started)
+        if (this.valid && token === this.token) {
+          this.rechecks = 0
+          this.remember([line], started)
+        }
       },
       valid: () =>
         this.valid &&
@@ -577,14 +740,17 @@ class Playback {
             token,
             audioTrack: this.audioTrack,
             technical: this.proof.tutorial.active,
-            context: this.hints((payload as { context?: VideoHints }).context),
+            context: this.hints((payload as { context?: VideoHints }).context, batch),
           })
         }
         return send({ ...payload, id: this.id, token, audioTrack: this.audioTrack })
       },
+      notice: (code) => {
+        if (this.token === token) this.ui.message(errors[code] || '字幕暂不可用')
+      },
       error: (code) => {
         if (this.token !== token) return
-        if (code === 'recheck') return this.reset()
+        if (code === 'recheck') return this.recheckSource()
         this.blocked = code
         this.speech?.close()
         this.speech = undefined
@@ -795,8 +961,11 @@ class Playback {
     }
     if (alternate && data.error === 'read') return this.loadCaptions(alternate, token)
     if (data.error) return this.tell(data.error === 'loading' ? 'read' : data.error)
-    if (bili && data.audioSource !== this.audioTrack) return this.reset()
-    const cues = data.events ? parseJson3(data.events) : clean(data.cues || [])
+    if (bili && data.audioSource !== this.audioTrack) return this.recheckSource()
+    const cues = compatibleCues(
+      data.events ? parseJson3(data.events) : clean(data.cues || []),
+      lines,
+    )
     if (!cues.length) return this.tell('read')
     this.restoreSource(source, lines)
     this.context.select(target.id, this.title)
@@ -809,19 +978,82 @@ class Playback {
         .join(' '),
     )
     this.source = data.source
-    const restored = restore(cues, target.lang, lines)
+    const time = this.video.currentTime
+    this.window.start(time)
+    const restored = restore(cues, target.lang, lines, { time, expand: this.smart })
     this.results = restored.results
     this.owner = restored.owner
     this.batches = restored.batches
     const current = locate(cues, this.video.currentTime)
-    if (bili) this.wait.bindStartup('caption:' + this.owner[current])
+    if (bili) this.wait.bindStartup(this.waitKey(this.owner[current]))
     this.status = this.results.has(current) ? 'ready' : 'waiting'
+    this.resumeReviews(lines, target.lang)
   }
-  async request(index: number) {
+  private get reviewScope() {
+    const mode = this.proof.tutorial.active ? 'technical' : 'ordinary:' + pref.reviewRevision
+    return JSON.stringify([pref.provider, pref.model, pref.revision, pref.context, mode])
+  }
+  private resumeReviews(lines: StoredLine[], lang: string) {
+    if (!pref.keySet || this.avoid || (!this.proof.tutorial.active && !pref.smartReview)) return
+    const pending = new Map<string, Group[]>()
+    const scope = this.reviewScope
+    for (const record of lines) {
+      if (!record.review || record.review.scope !== scope || record.manual) continue
+      const line = this.results.get(locate(this.cues, record.start))
+      if (!line || line.zh !== record.zh) continue
+      const { start, end, original } = this.caption(line)
+      if (start !== record.start || end !== record.end || original !== record.text) continue
+      const groups = pending.get(record.review.id) ?? []
+      groups.push(line)
+      pending.set(record.review.id, groups)
+    }
+    for (const [id, groups] of pending) this.checkCaptions(groups, lang, Date.now(), id, true)
+  }
+  private checkCaptions(
+    groups: Group[],
+    lang: string,
+    started: number,
+    id: string,
+    resume = false,
+  ) {
+    const items = groups.map((line) => {
+      const { start, end, original } = this.caption(line)
+      return { line, start, end, text: original }
+    })
+    const activity = this.cacheActivity
+    activity.reviews++
+    const draft = (flagged: Subject[]) => {
+      const review = { id, scope: this.reviewScope }
+      this.remember(
+        items.map((item) => {
+          const { first, last, terms, zh } = item.line
+          return {
+            start: item.start,
+            end: item.end,
+            text: item.text,
+            zh,
+            terms,
+            cues: this.cues.slice(first, last + 1),
+            review: flagged.includes(item) ? review : undefined,
+          }
+        }),
+        started,
+      )
+    }
+    void this.proof
+      .check(items, lang, started, resume ? { id, resume } : { id, draft })
+      .finally(() => activity.reviews--)
+  }
+  async request(index: number, prefetch: boolean) {
     const started = Date.now()
     const batch = this.batches[index]
     const token = this.token
+    const attempt = this.attempts.get(index) ?? new Attempts()
+    this.attempts.set(index, attempt)
+    const captionId = crypto.randomUUID()
+    this.flight.set(index, captionId)
     this.pending = index
+    this.distant = prefetch ? index : -1
     const first = batch.rows[0].id
     this.notifyContext()
     const epoch = this.context.epoch
@@ -836,45 +1068,87 @@ class Playback {
       track: this.selected,
       audioTrack: this.audioTrack,
       token,
+      captionId,
+      prefetch,
+      whole: this.whole,
+      continueId: this.detached,
+      remaining: attempt.remaining,
       batch,
       previous,
       technical,
-      context: this.hints(this.context.hints(this.cues[first].start)),
+      context: this.hints(this.context.hints(this.cues[first].start), batch),
     })
-    if (!this.valid || token !== this.token) return
-    this.pending = -1
-    if (answer.error === 'stale' || epoch !== this.context.epoch) {
-      // A temporarily missing manifest must not cause 10 requests per second.
-      if (bili && answer.error === 'stale') this.backoff = Date.now() + 1200
+    if (!this.valid || token !== this.token || this.flight.get(index) !== captionId) return
+    this.flight.delete(index)
+    if (this.distant === index) this.distant = -1
+    const late = this.pending !== index
+    if (!late) this.pending = -1
+    if (this.detached === captionId) this.detached = undefined
+    if (epoch !== this.context.epoch) {
+      this.attempts.delete(index)
       return
     }
     const error = answer.error
     if (error) {
+      if (error === 'rate') this.rateUntil = answer.retryAt || Date.now() + 12000
       if (
-        ['auth', 'funds', 'missing', 'model', 'permission', 'region', 'request'].includes(error)
+        late &&
+        (error === 'stale' ||
+          this.batches[index].rows.at(-1)!.id < locate(this.cues, this.video.currentTime))
       ) {
-        this.blocked = error
-        this.backoff = Infinity
-        this.tell(error)
+        this.failed.set(index, error === 'stale' ? 'network' : error)
         return
       }
-      if (error === 'format' || error === 'refused') {
-        this.failed.set(index, error)
-        // Background batches can be up to a minute ahead of the visible line.
-        if (!bili) this.tell(error)
-      } else {
-        this.backoff = Date.now() + (error === 'rate' ? 12000 : 3000)
-        if (++this.retries >= 3) this.backoff = Infinity
-        if (this.wait.holding && Number.isFinite(this.backoff)) this.wait.progress('retry')
-        else this.tell(error === 'rate' ? 'rate' : 'network')
+      if (error === 'recheck' || error === 'stale') {
+        // Keep the original track. Never fall back to uploading audio on a read error.
+        if (++attempt.rechecks <= maxRechecks) {
+          attempt.retryAt = Date.now() + 1200
+          return
+        }
+        this.blocked = 'read'
+        return this.tell('read')
       }
+      if (
+        [
+          'auth',
+          'funds',
+          'missing',
+          'model',
+          'permission',
+          'region',
+          'request',
+          'biliLogin',
+        ].includes(error)
+      ) {
+        this.blocked = error
+        return this.tell(error)
+      }
+      const current = this.owner[locate(this.cues, this.video.currentTime)] === index
+      if (
+        error !== 'format' &&
+        error !== 'refused' &&
+        attempt.retry(answer.calls ?? 1, error === 'rate' ? this.rateUntil - Date.now() : 3000)
+      ) {
+        if (error === 'rate') {
+          this.status = 'rate'
+          this.wait.finish()
+          this.ui.message(errors.rate)
+        } else if (current && this.wait.holding) this.wait.progress('retry')
+        return
+      }
+      this.failed.set(index, error)
       return
     }
-    this.backoff = this.retries = 0
+    this.attempts.delete(index)
+    this.lead.sample((Date.now() - started) / 1000)
     const groups: Group[] = answer.groups
     const next = this.batches[index + 1]
     const carry =
-      next && !this.results.has(next.rows[0].id) && !this.failed.has(index + 1)
+      !late &&
+      next &&
+      !this.attempts.has(index + 1) &&
+      !this.results.has(next.rows[0].id) &&
+      !this.failed.has(index + 1)
         ? deferTail(this.cues, groups, batch, next, locate(this.cues, this.video.currentTime))
         : undefined
     if (carry) {
@@ -887,35 +1161,17 @@ class Playback {
       this.resultEpoch.set(g, epoch)
       for (let k = g.first; k <= g.last; k++) this.results.set(k, g)
     }
-    this.remember(
-      groups.map((g) => {
-        const { start, end, original, zh } = this.caption(g)
-        return {
-          start,
-          end,
-          text: original,
-          zh,
-          terms: g.terms,
-          cues: this.cues.slice(g.first, g.last + 1),
-        }
-      }),
-      started,
-    )
-    if (technical)
-      void this.proof.check(
-        groups.map((line) => {
-          const { start, end, original } = this.caption(line)
-          return { line, start, end, text: original }
-        }),
-        batch.lang,
-        started,
-      )
+    this.checkCaptions(groups, batch.lang, started, captionId)
+    if (late) {
+      if (this.results.has(locate(this.cues, this.video.currentTime))) this.status = 'ready'
+      return
+    }
     const last = groups.at(-1)?.last
     if (
       last !== undefined &&
       !this.ad &&
       !this.video.seeking &&
-      (!this.video.paused || this.wait.holding)
+      (this.whole || !this.video.paused || this.wait.holding)
     ) {
       this.context.record({
         start: this.cues[first].start,
@@ -929,26 +1185,77 @@ class Playback {
     }
     this.status = 'ready'
   }
+  private planCaptions(time: number) {
+    const locked = new Map<number, Batch>()
+    for (const index of [...this.failed.keys(), ...this.attempts.keys()]) {
+      const batch = this.batches[index]
+      locked.set(batch.rows[0].id, batch)
+    }
+    const { batches, owner } = captionBatches(this.cues, this.language, this.results, {
+      time,
+      expand: this.smart || this.whole,
+      locked,
+    })
+    const remap = <T>(entries: Map<number, T>) =>
+      new Map([...entries].map(([index, value]) => [owner[this.batches[index].rows[0].id], value]))
+    this.attempts = remap(this.attempts)
+    this.failed = remap(this.failed)
+    this.batches = batches
+    this.owner = owner
+    this.replan = false
+  }
+  // Batch indices change when completed ranges are removed from the plan.
+  private waitKey(index: number) {
+    return bili ? 'caption:' + this.batches[index]?.rows[0].id : 'startup'
+  }
   pump(i: number, time: number) {
+    if (this.whole && !this.canCache) this.stopWhole()
     if (
-      i >= this.cues.length ||
-      this.pending !== -1 ||
-      Date.now() < this.backoff ||
-      (this.video.paused && !this.wait.holding) ||
-      this.video.ended
+      (!this.whole &&
+        (i >= this.cues.length || this.video.ended || (this.video.paused && !this.wait.holding))) ||
+      this.blocked ||
+      Date.now() < this.rateUntil
     )
       return
-    let j = this.owner[i]
-    while (
-      j < this.batches.length &&
-      (this.failed.has(j) || this.results.has(this.batches[j].rows[0].id))
+    if (this.replan && !this.flight.size) this.planCaptions(time)
+    const from = this.owner[i] ?? this.batches.length
+    if (this.pending !== -1) {
+      // Let a slow request finish, but stop it owning the next gap.
+      const key = this.waitKey(this.pending)
+      if (
+        (this.pending >= from && !(this.pending === from && this.wait.expired(key))) ||
+        (this.whole && (this.results.has(i) || i >= this.cues.length))
+      )
+        return
+      this.detached = this.flight.get(this.pending)
+      this.pending = -1
+    }
+    const j = nextCaptionBatch(
+      this.batches,
+      from,
+      this.whole,
+      this.results,
+      this.failed,
+      (k) => !this.flight.has(k) && Date.now() >= (this.attempts.get(k)?.retryAt ?? 0),
+      (k) => this.wait.expired(this.waitKey(k)),
     )
-      j++
-    if (j === this.batches.length) return
-    const ahead = this.cues[this.batches[j].rows[0].id].start - time
-    if (ahead <= 20) this.fill = true
-    if (ahead > 60) this.fill = false
-    if (this.fill) void this.request(j)
+    if (j < 0) {
+      if (
+        this.whole &&
+        !this.flight.size &&
+        ![...this.attempts.keys()].some((k) => !this.failed.has(k))
+      )
+        this.stopWhole()
+      return
+    }
+    const { rows } = this.batches[j]
+    const start = this.cues[rows[0].id].start
+    const end = this.cues[rows.at(-1)!.id].end
+    const lead = this.lead.seconds(this.video.playbackRate)
+    if (!this.whole && !this.window.allows(time, this.video.duration, start, end, lead, this.smart))
+      return
+    const paused = this.video.paused && !this.wait.holding
+    void this.request(j, j < from || paused || ((this.whole || this.smart) && start - time > lead))
   }
   private caption(group: Group): Target {
     return {
@@ -982,12 +1289,15 @@ class Playback {
       return
     }
     // A reused element can receive the new media URL after the page URL changes.
+    this.wait.expire()
     if (bili && this.wait.sourceChanged) this.reset()
     if (bili && this.audioTrack && performance.now() >= this.checkAt) void this.inspect()
     if (Date.now() >= this.expires) this.reset()
     if (ad || video.seeking || video.ended) this.vision.tick('')
     if (bili && video.seeking && this.wait.holding && !ad) return
     if (ad || video.seeking || (video.ended && !this.speech)) {
+      if (video.ended && !ad && !video.seeking && this.whole)
+        this.pump(this.cues.length, video.currentTime)
       if (ad || video.ended) this.wait.finish(false)
       if (this.audio) this.reset()
       this.ui.render('', '', pref.mode, false)
@@ -1021,7 +1331,7 @@ class Playback {
         if (hit) {
           if (this.proof.isPending(hit) && pref.sync) {
             if (this.wait.holding) this.wait.progress('review')
-            else this.wait.begin('cached-review:' + hit.start, 'review')
+            else this.wait.begin('supplement:' + hit.start, 'review')
           } else if (!this.filling) this.wait.finish()
           this.show(spokenSubject(hit))
         } else this.ui.render('', '', pref.mode, false)
@@ -1054,7 +1364,14 @@ class Playback {
       )
       const shown = line.zh && reviewed ? reviewed : line
       if ('subject' in line && line.subject) this.show(spokenSubject(line.subject), shown)
-      else this.ui.render(shown.original, shown.zh, pref.mode, !!line.original)
+      else
+        this.ui.render(
+          shown.original,
+          shown.zh,
+          pref.mode,
+          !!line.original,
+          !shown.zh && this.wait.timedOut,
+        )
       return
     }
     if (!this.cues.length) {
@@ -1075,12 +1392,16 @@ class Playback {
       group = this.results.get(i)
     // Do not interrupt a translated line for a pending prefetch. On Bilibili
     // wait again when playback actually reaches a different untranslated batch.
-    const retrying = this.backoff > 0 && Number.isFinite(this.backoff)
+    const at = this.owner[i]
+    const retrying = (this.attempts.get(at)?.retryAt ?? 0) > Date.now()
+    const active = this.flight.has(at)
     const waiting =
       c &&
       !group &&
       !this.failed.has(this.owner[i]) &&
-      (this.pending >= 0 || retrying) &&
+      !this.blocked &&
+      Date.now() >= this.rateUntil &&
+      (active || retrying) &&
       (bili ? this.wait.holding || c.start <= time + 0.1 : c.start <= time + 6)
     if (!pref.keySet && !group) {
       this.status = pref.permitted ? 'missing' : 'permission'
@@ -1097,32 +1418,39 @@ class Playback {
       if (this.wait.holding) {
         this.wait.bindStartup(key)
         this.wait.progress('review')
-      } else this.wait.begin(key, 'review')
+      } else if (!this.wait.bypassed(this.waitKey(at))) this.wait.begin(key, 'review')
     } else if (waiting && pref.sync) {
-      const stage = this.pending >= 0 ? 'translate' : 'retry'
-      const key = bili ? 'caption:' + this.owner[i] : undefined
+      const stage = active ? 'translate' : 'retry'
+      const key = this.waitKey(at)
       if (this.wait.holding) {
-        if (key) this.wait.bindStartup(key)
+        if (bili) this.wait.bindStartup(key)
         this.wait.progress(stage)
       } else this.wait.begin(key, stage)
-    } else if (bili && this.wait.holding && c && !group) {
+    } else if (
+      bili &&
+      this.wait.holding &&
+      c &&
+      !group &&
+      !this.blocked &&
+      !this.failed.has(at) &&
+      Date.now() >= this.rateUntil
+    ) {
       // A long silent intro can put the first line outside the prefetch range.
       // Allow a fresh hold when playback reaches it.
       this.wait.reset()
     } else this.wait.finish()
-    if (bili) {
-      const failed = c && c.start <= time && !group ? this.failed.get(this.owner[i]) : undefined
-      if (failed) {
-        if (this.reportedBatch !== this.owner[i]) {
-          this.reportedBatch = this.owner[i]
-          this.tell(failed)
-        }
-        this.status = failed
-      } else if (this.reportedBatch !== -1) {
-        this.reportedBatch = -1
-        this.ui.message('')
-        this.status = group ? 'ready' : 'waiting'
+    const failed = c && c.start <= time && !group ? this.failed.get(at) : undefined
+    if (failed) {
+      const first = this.batches[at].rows[0].id
+      if (this.reportedBatch !== first) {
+        this.reportedBatch = first
+        this.tell(failed)
       }
+      this.status = failed
+    } else if (this.reportedBatch !== -1) {
+      this.reportedBatch = -1
+      this.ui.message('')
+      this.status = group ? 'ready' : 'waiting'
     }
     if (!c || (c.start > time && (!group || this.cues[group.first].start > time))) {
       if (this.results.size && (!group || !this.resultEpoch.has(group))) this.vision.suspend()
@@ -1152,14 +1480,23 @@ class Playback {
     } else {
       if (this.blocked) this.status = this.blocked
       this.vision.tick(this.selected)
-      this.ui.render(c.text, '', pref.mode, true)
+      this.ui.render(
+        c.text,
+        '',
+        pref.mode,
+        true,
+        this.wait.timedOut || !!this.blocked || this.failed.has(at) || this.rateUntil > Date.now(),
+      )
       if (
         pref.keySet &&
         pref.mode === 'only' &&
         !this.wait.holding &&
         !this.notice &&
         !this.failed.has(this.owner[i]) &&
-        this.backoff === 0
+        !retrying &&
+        !this.wait.timedOut &&
+        !this.blocked &&
+        Date.now() >= this.rateUntil
       ) {
         this.notice = true
         this.ui.message('翻译中…')
@@ -1178,6 +1515,17 @@ class Playback {
       selected: this.selected,
       source: this.source,
       cacheFailed: this.cacheFailed,
+      cache: {
+        token: this.token,
+        available: this.canCache,
+        whole: this.whole,
+        cleared: this.cacheCleared,
+        audio: !!this.audio,
+        ready: this.results.size,
+        total: this.cues.length,
+        failed: this.failed.size,
+        ...this.cacheActivity,
+      },
       count: this.audio ? this.audio.lines.length + (this.speech?.count ?? 0) : this.cues.length,
       enabled: this.enabled,
     }
@@ -1234,6 +1582,7 @@ async function refresh() {
   loaded = true
   if (current) {
     void current.vision.configure()
+    current.configureReview()
     current.configureContext()
     current.invalidateContext()
     if (changedAuto) current.enabled = next.auto
@@ -1259,19 +1608,33 @@ function onMessage(m: any, _s: chrome.runtime.MessageSender, reply: (v: any) => 
     )
     return
   }
-  if (m.type === 'cacheCleared' && current && (!m.id || current.id === m.id)) current.clearEdits()
+  if (m.type === 'captionCheck') {
+    reply(current?.hasCaptionRequest(m.token, m.captionId) ?? false)
+    return
+  }
+  if (m.type === 'cacheCleared' && current && (!m.id || current.id === m.id)) current.cleared()
+  if (m.type === 'cacheSetting') {
+    pref.smartCache = m.enabled
+    current?.cacheSetting(m.enabled)
+  }
   if (m.type === 'visionChanged') void current?.vision.configure()
   if (m.type === 'refresh') {
     current?.vision.close()
     void refresh()
   }
   // Retain completed subtitles. New requests must not use the previous model's context.
+  if (m.type === 'reviewSetting') {
+    pref.smartReview = m.enabled
+    pref.reviewRevision = m.revision
+    current?.configureReview()
+  }
   if (m.type === 'contextSetting') {
     pref.context = m.enabled
     pref.contextMinutes = m.minutes
     current?.configureContext()
   }
   if (m.type === 'modelChanged' && pref.provider === 'openai') {
+    current?.stopWhole()
     current?.clearEdits()
     pref.model = m.model
     void current?.vision.configure()
@@ -1302,6 +1665,7 @@ function onMessage(m: any, _s: chrome.runtime.MessageSender, reply: (v: any) => 
     cycle()
   }
   if (current && current.id === m.id) {
+    if (m.type === 'cacheWhole') current.setWhole(m.enabled === true, m.token)
     if (m.type === 'tutorial') current.setTutorial(m.value)
     if (m.type === 'retranslate') {
       void current.retranslate(m.sentence).then(reply, () => reply({ result: 'failed' }))

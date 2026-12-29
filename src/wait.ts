@@ -10,15 +10,22 @@ export const waitStages = {
   translate: { label: '正在翻译字幕', done: 2, total: 3 },
   review: { label: '正在校对字幕', done: 3, total: 4 },
   retry: { label: '等待自动重试', done: 2, total: 3 },
-  ready: { label: '字幕已就绪', done: 1, total: 1 },
 }
 export type WaitStage = keyof typeof waitStages
+
+export const waitLimit = 5000
+type Release = 'ready' | 'timeout' | 'skip'
 
 // Each key can pause once, including when the user overrides the wait.
 export class SubtitleWait {
   private used?: string
   private opening = false
-  private onRelease?: () => void
+  private onRelease?: (reason: Release) => void
+  private timer?: ReturnType<typeof setTimeout>
+  private deadline = 0
+  private released = new Set<string>()
+  private skipped = false
+  timedOut = false
   private stage?: WaitStage
   private src = ''
   get holding() {
@@ -40,22 +47,41 @@ export class SubtitleWait {
       this.video.pause()
       return
     }
-    this.finish(false)
+    this.finish(false, 'skip')
   }
   bindStartup(key: string) {
     // A restored position can change the first batch while the video is held.
-    if (this.used === 'startup' || this.holding) this.used = key
+    if (this.used === 'startup' || this.holding) {
+      this.used = key
+      this.released.add(key)
+    }
   }
-  begin(key = 'startup', stage: WaitStage = 'captions', onRelease?: () => void) {
+  begin(key = 'startup', stage: WaitStage = 'captions', onRelease?: (reason: Release) => void) {
     const v = this.video
-    if (this.used === key || this.holding || v.paused || v.ended || v.seeking || !this.valid())
+    if (this.released.has(key) || this.holding || v.paused || v.ended || v.seeking || !this.valid())
       return false
     v.pause()
     if (!v.paused) return false
     this.hold(key, stage, onRelease)
     return true
   }
-  private hold(key: string, stage: WaitStage, onRelease?: () => void) {
+  private hold(
+    key: string,
+    stage: WaitStage,
+    onRelease?: (reason: Release) => void,
+    deadline = performance.now() + waitLimit,
+  ) {
+    this.released.add(key)
+    this.skipped = false
+    this.timedOut = false
+    this.deadline = deadline
+    const timer = setTimeout(
+      () => {
+        if (this.timer === timer) this.finish(true, 'timeout')
+      },
+      Math.max(0, Math.ceil(deadline - performance.now())),
+    )
+    this.timer = timer
     this.used = key
     this.opening = key === 'startup'
     this.src = this.video.currentSrc
@@ -78,8 +104,8 @@ export class SubtitleWait {
       !this.valid()
     )
       return false
-    previous.finish(false)
-    this.hold('startup', 'source')
+    previous.finish(false, 'skip')
+    this.hold('startup', 'source', undefined, previous.deadline)
     return true
   }
   progress(stage: WaitStage) {
@@ -87,23 +113,35 @@ export class SubtitleWait {
     this.stage = stage
     this.report?.(stage)
   }
-  reading() {
-    this.progress('ready')
+  bypassed(key: string) {
+    return (this.timedOut || this.skipped) && this.used === key
   }
-  finish(resume = true) {
+  expired(key: string) {
+    return this.timedOut && this.used === key
+  }
+  expire() {
+    if (this.holding && performance.now() >= this.deadline) this.finish(true, 'timeout')
+  }
+  finish(resume = true, reason: Release = 'ready') {
     if (!this.holding) return
+    clearTimeout(this.timer)
+    this.timer = undefined
+    this.skipped = reason === 'skip'
+    this.timedOut = reason === 'timeout'
     this.opening = false
     this.stage = undefined
     const release = this.onRelease
     this.onRelease = undefined
-    release?.()
+    release?.(reason)
     this.report?.()
     const v = this.video
     if (resume && this.valid() && v.currentSrc === this.src && v.paused && !v.ended)
       void v.play().catch(() => this.notice('请点击播放继续观看'))
   }
   reset() {
-    this.finish()
+    this.finish(true, 'skip')
+    this.released.clear()
+    this.timedOut = false
     this.used = undefined
   }
   dispose() {

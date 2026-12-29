@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "双幕 · YouTube 与 B 站字幕翻译",
-  "version": "0.9.0",
+  "version": "1.0.0",
   "minimum_chrome_version": "120",
   "description": "使用自己的 DeepSeek 或 OpenAI 密钥翻译 YouTube 和 B 站普通视频字幕，支持语音识别和双语显示。",
   "permissions": ["storage", "scripting"],
@@ -18,5 +18,6 @@
     { "matches": ["https://www.youtube.com/*"], "js": ["player.js"], "run_at": "document_start" }
   ],
   "action": { "default_title": "双幕 · 字幕设置", "default_popup": "popup.html" },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
   "icons": { "16": "16.png", "32": "32.png", "48": "48.png", "128": "128.png" }
 }

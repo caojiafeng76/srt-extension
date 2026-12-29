@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>双幕 · 字幕设置</title>
+    <link rel="stylesheet" href="settings.css" />
+  </head>
+  <body class="settings">
+    <aside>
+      <div class="brand"><img width="32" height="32" src="32.png" alt="" />双幕</div>
+      <nav aria-label="双幕设置分类">
+        <button data-panel="appearance" aria-current="page">
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2.5" y="4.5" width="19" height="15" rx="3" />
+            <path d="M6 11h12M6 15h4m3 0h5" /></svg
+          >字幕外观
+        </button>
+        <button data-panel="playback">
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" />
+            <path d="m10 8 6 4-6 4Z" /></svg
+          >播放与识别
+        </button>
+        <button data-panel="translation">
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M3 5h12M9 3v2m3 0c-.8 4.4-3.9 9-9 11m3-8c.7 2 3.7 5.4 6 6m0 7 5-12 5 12m-8-4h6"
+            /></svg
+          >翻译服务
+        </button>
+        <button data-panel="privacy">
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 2 4 5v6c0 5 4 8.5 8 11 4-2.5 8-6 8-11V5Z" />
+            <path d="m8.5 11.7 2.5 2.5 4.8-5" /></svg
+          >隐私与缓存
+        </button>
+      </nav>
+    </aside>
+    <main>
+      <section id="appearance">
+        <div class="bar">
+          <h1>字幕外观</h1>
+          <details id="reset">
+            <summary>
+              <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M3.5 10a8.6 8.6 0 1 1 1.4 7M3.5 4.5V10H9" /></svg
+              >恢复默认
+            </summary>
+            <div>
+              <button id="resetFamilies">恢复默认字体</button
+              ><button id="resetFonts">恢复默认字号</button
+              ><button id="resetColors">恢复默认颜色</button>
+            </div>
+          </details>
+        </div>
+        <div class="poster">
+          <div id="sample">
+            <span class="cn" lang="zh-CN">等灯塔亮起，我们就出发。</span
+            ><span class="en" lang="en">We leave when the light comes on.</span>
+          </div>
+        </div>
+        <div class="modes" role="group" aria-label="字幕模式">
+          <button data-mode="zh" aria-pressed="true">中文在上</button
+          ><button data-mode="original" aria-pressed="false">原文在上</button
+          ><button data-mode="only" aria-pressed="false">仅中文</button>
+        </div>
+
+        <div class="style-row headings" aria-hidden="true">
+          <span>字幕</span><span>字体</span><span>字号</span><span>颜色</span>
+        </div>
+        <div class="style-row">
+          <strong>译文</strong>
+          <select id="zhFamily" aria-label="译文字体"></select>
+          <div class="size">
+            <input id="zhRange" type="range" aria-label="译文字号" /><label
+              ><input type="number" id="zhSize" aria-label="译文字号数值" />px</label
+            >
+          </div>
+          <div class="color">
+            <input type="color" id="zhColor" aria-label="译文颜色" /><input
+              id="zhHex"
+              type="text"
+              aria-label="译文颜色十六进制值"
+              spellcheck="false"
+              maxlength="7"
+              autocomplete="off"
+            />
+          </div>
+        </div>
+        <div class="style-row">
+          <strong>原文</strong>
+          <select id="originalFamily" aria-label="原文字体"></select>
+          <div class="size">
+            <input id="originalRange" type="range" aria-label="原文字号" /><label
+              ><input type="number" id="originalSize" aria-label="原文字号数值" />px</label
+            >
+          </div>
+          <div class="color">
+            <input type="color" id="originalColor" aria-label="原文颜色" /><input
+              id="originalHex"
+              type="text"
+              aria-label="原文颜色十六进制值"
+              spellcheck="false"
+              maxlength="7"
+              autocomplete="off"
+            />
+          </div>
+        </div>
+        <div class="search">
+          <div class="search-bar">
+            <button id="localFonts" aria-expanded="false" aria-controls="fontSearch">
+              <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="10" cy="10" r="6.6" />
+                <path d="m15 15 6 6" /></svg
+              >搜索本机字体</button
+            ><small id="fontHint" role="status">仅在本机搜索，不上传字体。</small>
+          </div>
+          <div id="fontSearch" hidden>
+            <div class="bar">
+              <label
+                >应用到<select id="fontTarget">
+                  <option value="zh">译文</option>
+                  <option value="original">原文</option>
+                </select></label
+              ><input
+                id="fontQuery"
+                type="search"
+                aria-label="查找字体"
+                placeholder="输入字体名称"
+                autocomplete="off"
+              />
+            </div>
+            <div id="fontList"></div>
+          </div>
+        </div>
+      </section>
+      <section id="playback" hidden>
+        <h1>播放与识别</h1>
+        <h2>视频播放</h2>
+        <label class="bar">自动翻译<input type="checkbox" id="auto" /></label>
+        <label class="bar"
+          >启用 B 站普通视频<input id="bili" type="checkbox" aria-describedby="biliHint"
+        /></label>
+        <small id="biliHint"
+          >首次开启需授权。无原文或仅有中文字幕时可能上传音频，语种不明时会试识别一次，可能计费。</small
+        >
+        <label class="bar">等待字幕同步<input id="sync" type="checkbox" /></label>
+        <small>开播最多等待 5 秒，点击播放可跳过。</small>
+        <h2>语音与预缓存</h2>
+        <label class="bar">缺少原字幕时自动识别语音<input id="asr" type="checkbox" /></label>
+        <small>会将视频音频分段发给服务商，按时长计费。</small>
+        <label class="bar">智能预缓存<input id="smartCache" type="checkbox" /></label>
+        <small>提前翻译后续 2 分钟的字幕。仅限有原字幕的视频，未观看部分也会计费。</small>
+      </section>
+      <section id="translation" hidden>
+        <h1>翻译服务</h1>
+        <h2>服务商与密钥</h2>
+        <form>
+          <div class="services">
+            <label
+              >服务商
+              <select id="provider" disabled>
+                <option value="deepseek">DeepSeek</option>
+                <option value="openai">OpenAI</option>
+              </select>
+            </label>
+            <label id="modelRow" hidden
+              >翻译模型
+              <select id="model">
+                <option value="gpt-6-luna">GPT-6 Luna</option>
+                <option value="gpt-6.2-sol">GPT-6.2 Sol</option>
+              </select>
+            </label>
+          </div>
+          <button id="grant" type="button" hidden>授权访问 OpenAI 接口</button>
+          <div class="bar">
+            <label id="keyLabel" for="key">DeepSeek API Key</label
+            ><button type="button" id="remove" hidden>删除密钥</button>
+          </div>
+          <div class="row">
+            <input
+              id="key"
+              type="password"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="输入 sk- 开头的密钥"
+              required
+            /><button id="save">保存</button>
+          </div>
+          <p>
+            密钥在本机未加密保存。启用后，字幕与上下文发往
+            <span id="destination">DeepSeek</span
+            >，按用量计费。缺少原字幕时默认分段上传视频音频，另按时长计费，可在「播放与识别」中关闭。
+          </p>
+        </form>
+
+        <a
+          id="getKey"
+          href="https://platform.deepseek.com/api_keys"
+          target="_blank"
+          rel="noopener noreferrer"
+          >获取密钥 ↗</a
+        >
+        <h2>翻译质量</h2>
+        <div class="bar">
+          <label for="context">上下文感知</label>
+          <label id="intervalRow"
+            >更新间隔
+            <select id="contextMinutes">
+              <option value="1">1 分钟</option>
+              <option value="3" selected>3 分钟</option>
+              <option value="5">5 分钟</option>
+            </select>
+          </label>
+          <input id="context" type="checkbox" aria-describedby="contextHint" checked />
+        </div>
+        <small id="contextHint">将标题和部分字幕或转写发给服务商，可能额外计费。</small>
+        <label class="bar"
+          >智能翻译校对<input
+            id="smartReview"
+            type="checkbox"
+            aria-describedby="reviewHint"
+            checked
+        /></label>
+        <small id="reviewHint"
+          >普通视频仅对疑似错译额外校对一次，发送原文、初译和邻句，可能额外计费。</small
+        >
+
+        <h2>AI 画面理解</h2>
+        <p>
+          在视频页面打开双幕弹窗，可设置画面用量并授权当前视频或站点向所选服务商发送画面。画面分析可能额外计费。
+        </p>
+      </section>
+      <section id="privacy" hidden>
+        <h1>隐私与缓存</h1>
+        <h2>字幕缓存</h2>
+        <div class="bar">本机保留 7 天<button id="clear">清除全部缓存</button></div>
+        <p>只想清除一部视频的缓存？在视频页面打开双幕弹窗，展开「当前视频」。</p>
+        <h2>本机数据</h2>
+        <p>
+          API
+          密钥在本机未加密保存。字幕外观设置保存在当前浏览器。搜索字体只读取本机字体名称，不上传字体列表或字体文件。
+        </p>
+        <h2>服务商与用量</h2>
+        <p>
+          翻译、识别、上下文感知与校对会按选项发送字幕、音频或视频标题。画面分析需单独授权。服务费用按实际用量计算。
+        </p>
+        <a
+          href="https://github.com/caojiafeng76/srt-extension/blob/main/PRIVACY.md"
+          target="_blank"
+          rel="noopener noreferrer"
+          >隐私政策</a
+        >
+      </section>
+      <div id="result" role="status"></div>
+    </main>
+    <script src="options.js"></script>
+  </body>
+</html>

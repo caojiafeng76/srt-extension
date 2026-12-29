@@ -93,7 +93,21 @@ async function execute(m: Command) {
     return {}
   const expires = Date.now() + lifetime
   await transaction((store) => {
-    for (const { start, end, text, zh, cues, originalOnly, upgrade, replace, terms } of m.lines) {
+    for (const {
+      start,
+      end,
+      text,
+      zh,
+      cues,
+      originalOnly,
+      upgrade,
+      replace,
+      terms,
+      manual,
+      review,
+      automaticFrom,
+      rawText,
+    } of m.lines) {
       const partial = m.id.startsWith('bili:') && originalOnly === true && !zh && !!text && !cues
       if (
         !Number.isFinite(start) ||
@@ -113,8 +127,19 @@ async function execute(m: Command) {
           const cursor = find.result
           const old = cursor?.value as StoredLine | undefined
           if (!cursor || !old || !zh || old.expires <= Date.now() || old.end < end) return
+          // Automated replacements target only a matching draft. Never overwrite a
+          // manual revision from a second tab or an unrelated legacy group.
+          if (
+            automaticFrom !== undefined &&
+            (old.manual ||
+              old.zh !== automaticFrom ||
+              old.start !== start ||
+              old.end !== end ||
+              old.text !== text)
+          )
+            return
           if (old.start === start && old.end === end && old.text === text)
-            cursor.update({ ...old, zh, terms })
+            cursor.update({ ...old, zh, terms, manual, review: undefined })
           else if (old.start < start || old.end > end) {
             const revisions = (old.revisions ?? []).filter((r) => r.start !== start)
             revisions.push({ start, end, text, zh, terms })
@@ -131,11 +156,11 @@ async function execute(m: Command) {
           if (
             old?.originalOnly &&
             old.expires > Date.now() &&
-            old.text === text &&
+            old.text === (rawText ?? text) &&
             old.end === end &&
             zh
           )
-            store.put({ ...old, originalOnly: false, terms, zh })
+            store.put({ ...old, originalOnly: false, text, rawText, terms, zh })
           return
         }
         if (old?.expires > Date.now() && m.id.startsWith('bili:')) {
@@ -161,6 +186,8 @@ async function execute(m: Command) {
           zh,
           cues,
           terms,
+          ...(review && cues ? { review } : {}),
+          ...(rawText && rawText !== text ? { rawText } : {}),
           expires,
           ...(partial ? { originalOnly: true } : {}),
         })

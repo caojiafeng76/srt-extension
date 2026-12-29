@@ -1,5 +1,5 @@
 import type { Mode } from './core'
-import type { Fonts } from './fonts'
+import { applyStyle, type Fonts } from './fonts'
 import { waitStages, type WaitStage } from './wait'
 
 export function display(player: HTMLElement, toggle: () => void) {
@@ -92,10 +92,8 @@ export function display(player: HTMLElement, toggle: () => void) {
       layer.classList.toggle('raised', raised)
     },
     setFonts(fonts: Fonts) {
-      zh.style.fontSize = fonts.zh + 'px'
-      orig.style.fontSize = fonts.original + 'px'
-      zh.style.color = fonts.colors.zh
-      orig.style.color = fonts.colors.original
+      applyStyle(zh, fonts, 'zh')
+      applyStyle(orig, fonts, 'original')
     },
     mount(on: boolean, status: string, controls: boolean) {
       const cc = player.querySelector(bili ? '.bpx-player-ctrl-subtitle' : '.ytp-subtitles-button')
@@ -115,11 +113,19 @@ export function display(player: HTMLElement, toggle: () => void) {
         button.setAttribute('aria-pressed', String(on))
       }
     },
+    reviewNotice() {
+      const msg =
+        '智能翻译校对已开启。疑似错译会连同初译和邻句发给当前服务商，可能额外计费，可在设置中关闭。'
+      note.textContent = msg
+      setTimeout(() => {
+        if (note.textContent === msg) note.textContent = ''
+      }, 6000)
+    },
     contextNotice() {
       note.textContent =
         '上下文感知已开启。视频标题和部分字幕或转写将发给所选服务商生成摘要和术语表，可能额外计费。可在双幕设置中关闭。'
       setTimeout(() => {
-        note.textContent = ''
+        if (note.textContent?.startsWith('上下文感知')) note.textContent = ''
       }, 6000)
     },
     progress(stage?: WaitStage) {
@@ -131,7 +137,7 @@ export function display(player: HTMLElement, toggle: () => void) {
       stageLabel.textContent = label
       bar.value = Math.round((done / total) * 100)
       percent.textContent = bar.value + '%'
-      hint.textContent = stage === 'ready' ? '即将继续播放' : '点击播放可跳过等待'
+      hint.textContent = '最多等待 5 秒，点击播放可跳过等待'
     },
     message(text: string) {
       if (!panel.hidden) return
@@ -139,12 +145,12 @@ export function display(player: HTMLElement, toggle: () => void) {
       toast.textContent = text
       if (text) timeout = window.setTimeout(() => (toast.textContent = ''), 3200)
     },
-    render(source: string, translation: string, mode: Mode, active: boolean) {
+    render(source: string, translation: string, mode: Mode, active: boolean, fallback = false) {
       player.classList.toggle('sm-using', active && (!bili || !!source || !!translation))
-      const sig = JSON.stringify([source, translation, mode])
+      const sig = JSON.stringify([source, translation, mode, fallback])
       if (last === sig) return
       last = sig
-      orig.textContent = !raised && mode === 'only' ? '' : source
+      orig.textContent = !raised && mode === 'only' && !fallback ? '' : source
       zh.textContent = raised ? '' : translation
       section.replaceChildren(...(mode === 'original' ? [orig, zh] : [zh, orig]))
     },

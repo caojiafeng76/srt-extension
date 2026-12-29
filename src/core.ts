@@ -36,6 +36,16 @@ export function nameEdits(text: string, changes: unknown, terms: readonly { sour
       from.length > 64 ||
       /[!?。！？,，;；\r\n]/u.test(from) ||
       from.split(/\s+/u).length > 6 ||
+      // Never let a proposed name replacement consume a clause or change a quantity.
+      /\b(?:not|no|never|without|cannot|avoid|unless|[a-z]+n['’]t|do|use|enable|disable|install|remove|delete|add|set|open|close|run|turn|push|pull|start|stop|send|save|replace|update|move|click|select|download|upload|seconds?|ms|minutes?|one|two|three|four|five|six|seven|eight|nine|ten)\b|不|没|无|禁止|ない|[=<>%+*/]/iu.test(
+        from,
+      ) ||
+      !/\p{L}/u.test(from) ||
+      typeof to !== 'string' ||
+      /\b(?:no|not|never|without|cannot|unless|[a-z]+n['’]t|do|use|enable|disable|install|remove|delete|add|set|run|turn|push|pull)\b|[!?。！？,，;；\r\n]|不要|禁止/iu.test(
+        to,
+      ) ||
+      (from.match(/\d+/g) ?? []).join() !== (to.match(/\d+/g) ?? []).join() ||
       !terms.some((t) => t.source === to) ||
       from === to
     )
@@ -63,7 +73,15 @@ export function applyNameEdits(text: string, edits: NameEdit[] = []) {
   for (const e of edits) text = text.slice(0, e.start) + e.to + text.slice(e.end)
   return text
 }
-export type Unit = { id: number; text: string; gap: number; duration: number }
+export type Reference = { before: string[]; after: string[] }
+export type Unit = {
+  id: number
+  text: string
+  gap: number
+  duration: number
+  reference?: Reference
+  draft?: string
+}
 export interface Batch {
   lang: string
   before: string[]

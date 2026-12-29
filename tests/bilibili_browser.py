@@ -91,6 +91,11 @@ def route(r):
             tracks = [{"id_str":"9","lan":"en","lan_doc":"英语","subtitle_url":"//subtitle.bilibili.com/slow"}]
         if cid >= 110:
             tracks = [{"id_str":str(cid),"lan":"en","lan_doc":"英语","subtitle_url":"//subtitle.bilibili.com/start"}]
+        if cid in (310,320,330,340):
+            tracks[0]["subtitle_url"] = "//subtitle.bilibili.com/retry"
+            if metadata.count(cid)>1:
+                if cid==310: return r.fulfill(status=403,headers=headers)
+                if cid==320: tracks[0]['id_str']='replaced'
         if cid == 180:
             tracks[0]["subtitle_url"] = "//subtitle.bilibili.com/intro"
         if cid in (210,220):
@@ -131,6 +136,11 @@ def route(r):
                          headers={"Access-Control-Allow-Origin":"*"})
     if url == "https://subtitle.bilibili.com/start":
         return r.fulfill(json={"body":[{"from":0,"to":45,"content":"Opening."}]},
+                         headers={"Access-Control-Allow-Origin":"*"})
+    if url == "https://subtitle.bilibili.com/retry":
+        return r.fulfill(json={"body":[{"from":0,"to":10,"content":"Start."},
+                                       {"from":10,"to":32,"content":"Retry."},
+                                       {"from":32,"to":48,"content":"Next."}]},
                          headers={"Access-Control-Allow-Origin":"*"})
     if url == "https://subtitle.bilibili.com/slow":
         return r.fulfill(json={"body":[{"from":0,"to":10,"content":"First."},
@@ -186,9 +196,27 @@ with sync_playwright() as pw, tempfile.TemporaryDirectory(ignore_cleanup_errors=
        const rows=JSON.parse(JSON.parse(o.body).messages[1].content).rows
        if(rows[0].draft){
          self.reviewRows=rows
-         await new Promise(resolve=>{self.finishReview=resolve})
+         // As with fetch, navigating away must release the held review slot.
+         o.signal.throwIfAborted()
+         await new Promise(resolve=>{
+           self.finishReview=resolve
+           o.signal.addEventListener('abort',resolve,{once:true})
+         })
+         o.signal.throwIfAborted()
          const groups=[{first:0,last:0,zh:'不要将 retries 设为 0。'}]
          return Response.json({choices:[{message:{content:JSON.stringify({groups})}}]})
+       }
+       if(rows[0].text==='Start.' && self.expireTracks) {
+         self.realClock=Date.now
+         Date.now=()=>self.realClock()+31000
+       }
+       if(rows[0].text==='Start.' && self.limited) {
+         self.limited.push(Date.now())
+         if(self.limited.length===1)return new Response('',{status:429,headers:{'Retry-After':'2'}})
+       }
+       if(rows[0].text==='Retry.' && self.offline) {
+         self.failures++
+         return new Response('',{status:503})
        }
        if(rows[0].text==='Bad.')return Response.json({choices:[]})
        if(rows[0].text==='Second.' && !self.retried){
@@ -197,7 +225,7 @@ with sync_playwright() as pw, tempfile.TemporaryDirectory(ignore_cleanup_errors=
        }
        if(['First.','Second.','Third.','After intro.'].includes(rows[0].text)){
          self.line=rows[0].text
-         await new Promise(resolve=>{self.release=resolve})
+         await new Promise(resolve=>{self.release=resolve;if(self.line==='Second.')self.releaseSecond=resolve})
        }
        const groups=rows.map(r=>({first:r.id,last:r.id,zh:r.text==='Open the file.'?'打开文件。':
          r.text==='Save the file.'?'保存文件。':'你好'}))
@@ -208,7 +236,7 @@ with sync_playwright() as pw, tempfile.TemporaryDirectory(ignore_cleanup_errors=
     page=ctx.pages[0]
     page.goto(video)
     popup=ctx.new_page()
-    popup.goto("chrome-extension://"+sw.url.split("/")[2]+"/popup.html")
+    popup.goto("chrome-extension://"+sw.url.split("/")[2]+"/options.html")
     assert popup.evaluate("chrome.runtime.sendMessage({type:'biliPermission'})")=={}
     page.bring_to_front()
     def message(kind="info", **kwargs):
@@ -313,7 +341,9 @@ with sync_playwright() as pw, tempfile.TemporaryDirectory(ignore_cleanup_errors=
     assert "失败" not in page.locator(".sm-layer aside").first.text_content()
     assert counts()==[5,7]
     # Do not stop for prefetch. Stop when the second batch actually falls due.
-    sw.evaluate("chrome.storage.local.set({sync:true})")
+    popup.select_option('#originalFamily','Georgia')
+    popup.wait_for_function("async()=>(await chrome.storage.local.get('fonts')).fonts?.families?.original==='Georgia'")
+    sw.evaluate("chrome.storage.local.set({sync:true,mode:'only'})")
     page.goto(video+"?p=9")
     until(lambda:sw.evaluate("self.line==='First.'"))
     assert page.evaluate("v.paused") and message()["status"]=="syncing"
@@ -324,10 +354,11 @@ with sync_playwright() as pw, tempfile.TemporaryDirectory(ignore_cleanup_errors=
     until(lambda:page.evaluate("v.paused"))
     assert 9.8 <= page.evaluate("v.currentTime") <= 11.5
     assert message()["status"]=="syncing"
-    stopped=page.evaluate("v.currentTime")
+    stopped=page.evaluate("window.heldAt=performance.now();v.currentTime")
     panel=page.locator('.sm-progress')
     assert panel.is_visible() and '等待自动重试' in panel.inner_text()
-    page.wait_for_timeout(6650)
+    assert page.locator('.sm-layer .orig').text_content()==''
+    page.wait_for_timeout(2000)
     assert panel.is_visible() and '正在翻译字幕' in panel.inner_text()
     assert '点击播放可跳过等待' in panel.inner_text() and '67%' in panel.inner_text()
     assert panel.locator('progress').evaluate('el=>el.value')==67
@@ -336,11 +367,20 @@ with sync_playwright() as pw, tempfile.TemporaryDirectory(ignore_cleanup_errors=
     assert page.evaluate("v.paused") and message()["status"]=="syncing"
     assert abs(page.evaluate("v.currentTime")-stopped)<0.05
     assert sw.evaluate("self.line==='Second.'")
-    sw.evaluate("self.release()")
+    until(lambda:not page.evaluate("v.paused"),4200)
+    assert 4600 < page.evaluate("performance.now()-window.heldAt") < 5550
+    assert page.locator('.sm-layer .orig').inner_text()=='Second.'
+    assert 'Georgia' in page.locator('.sm-layer .orig').evaluate('el=>getComputedStyle(el).fontFamily')
+    sw.evaluate("chrome.storage.local.set({mode:'zh'})")
+    message('mode',mode='zh')
     until(lambda:sw.evaluate("self.line==='Third.'"))
     assert not page.evaluate("v.paused") and not panel.is_visible()
     until(lambda:page.evaluate("v.paused"))
     assert 31.8 <= page.evaluate("v.currentTime") <= 33.5
+    sw.evaluate("self.releaseSecond()")
+    page.wait_for_timeout(350)
+    assert page.evaluate("v.paused") and panel.is_visible()
+    assert page.locator('.sm-layer .orig').inner_text()=='Third.'
     page.evaluate("v.play()")
     page.wait_for_timeout(450)
     assert not page.evaluate("v.paused") and not panel.is_visible()
@@ -353,11 +393,10 @@ with sync_playwright() as pw, tempfile.TemporaryDirectory(ignore_cleanup_errors=
     until(lambda:sw.evaluate("self.sizes.length>=2"),40000)
     assert sw.evaluate("self.sizes")==[192044,192044],sw.evaluate("self.sizes")
     until(lambda:message()["status"]=="speaking")
-    assert page.evaluate("v.paused")
-    assert panel.is_visible() and '100%' in panel.inner_text()
-    until(lambda:not page.evaluate("v.paused"))
+    assert not page.evaluate("v.paused")
+    assert page.evaluate("pauses.every(time=>time<1)"), page.evaluate("pauses")
     assert not panel.is_visible()
-    print("Captured 6s probe and 6s regular WAV, resumed after translation")
+    print("Captured 6s probe and 6s regular WAV, no mid-speech pauses")
 
     # Stop before metadata arrives, even with a cached first line or a reused video.
     def waiting_for_list(cid):
@@ -550,6 +589,51 @@ with sync_playwright() as pw, tempfile.TemporaryDirectory(ignore_cleanup_errors=
         if part==28:
             assert metadata.count(280)>=3
     print("Bilibili native CC, delayed menu, automatic English fallback and ASR guard OK")
+    sw.evaluate("chrome.storage.local.set({sync:true})")
+    # Expire the worker's 30 s source cache, preserving the same CID and audio.
+    for part,status,reads in [(31,'biliLogin',2),(32,'read',4)]:
+        before=counts()
+        sw.evaluate("self.expireTracks=true")
+        page.goto(video+f"?p={part}")
+        waiting_for_list(part*10)
+        release_list(part*10)
+        until(lambda:message()['status']==status)
+        page.wait_for_timeout(1600)
+        assert metadata.count(part*10)==reads, metadata
+        assert counts()==[before[0],before[1]+1], counts()
+        assert not page.evaluate("v.paused")
+        sw.evaluate("Date.now=self.realClock;self.expireTracks=false")
+    print("Login stopped immediately, stale track bounded at two rechecks")
+    sw.evaluate("self.offline=true;self.failures=0")
+    page.goto(video+'?p=33')
+    waiting_for_list(330)
+    release_list(330)
+    until(lambda:sw.evaluate('self.failures===3'))
+    page.evaluate('v.currentTime=33')
+    until(lambda:page.locator('.sm-layer .orig').inner_text()=='Next.' and page.locator('.sm-layer .zh').inner_text()=='你好')
+    assert sw.evaluate('self.failures')==3
+    sw.evaluate("self.offline=false")
+    print("Three failures did not block next batch")
+    # An explicit full pass can fill only the failed gap behind a paused playhead.
+    page.evaluate("v.pause()")
+    before = counts()
+    cache = message()["cache"]
+    assert cache["failed"] == 1 and cache["available"] and cache["ready"] == 2, cache
+    message("cacheWhole", enabled=True, token=cache["token"])
+    until(lambda: message()["cache"]["ready"] == 3 and not message()["cache"]["whole"])
+    assert counts() == [before[0], before[1]+1] and page.evaluate("v.paused")
+    assert not message()["cache"]["failed"]
+    print("Paused Bilibili full pass recovered only the missing subtitle")
+    sw.evaluate("self.limited=[]")
+    page.goto(video+'?p=34')
+    waiting_for_list(340)
+    release_list(340)
+    until(lambda:sw.evaluate('self.limited.length===1') and not page.evaluate("v.paused"))
+    until(lambda:page.locator('.sm-layer .zh').inner_text()=='你好')
+    times=sw.evaluate("self.limited")
+    assert len(times)==2 and times[1]-times[0]>=2000, times
+    assert not page.evaluate("v.paused")
+    print("Rate limit released playback, retried after",times[1]-times[0],"ms")
     page.evaluate("history.pushState({},'', '/bangumi/play/ep123')")
     until(lambda:page.locator(".sm-layer").count()==0)
     page.evaluate("history.pushState({},'', '/video/BV1qW4y1a7fU/')")
@@ -560,6 +644,7 @@ with sync_playwright() as pw, tempfile.TemporaryDirectory(ignore_cleanup_errors=
     until(lambda:page.locator(".sm-layer").count()==0)
     assert not sw.evaluate("chrome.scripting.getRegisteredContentScripts()")
     popup.reload()
+    popup.click('[data-panel=playback]')
     popup.wait_for_function("!!document.querySelector('#bili').onchange", timeout=4000)
     popup.evaluate("()=>{chrome.permissions.request=async()=>false}")
     popup.locator('#bili').click()

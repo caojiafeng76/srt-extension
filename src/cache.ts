@@ -1,6 +1,7 @@
 import {
   joinText,
   barriers,
+  boundary,
   locate,
   makeBatch,
   rangeBatch,
@@ -8,12 +9,18 @@ import {
   type Cue,
   type Group,
 } from './core'
-import { cachedTranslations, splitCue } from './sentences'
+import { cachedTranslations, splitCue, sentences } from './sentences'
 
 export const lifetime = 7 * 24 * 60 * 60 * 1000
 export interface CachedLine extends Cue {
   terms?: import('./context').Term[]
+  // A complete translation needs no network access on replay. Only an
+  // interrupted text check may be resumed with identical service settings.
+  review?: { id: string; scope: string }
   replace?: boolean
+  automaticFrom?: string
+  manual?: boolean
+  rawText?: string
   // Single-sentence revisions within a legacy multi-sentence record.
   revisions?: (Cue & { zh: string; terms?: import('./context').Term[] })[]
   originalOnly?: boolean
@@ -39,13 +46,35 @@ function matches(cues: Cue[], first: number, savedCues: Cue[]) {
   )
 }
 
+// Keep verified old screens and their edits when a code span is no longer split.
+// Only reuse exact matches. Missing screens still go through the usual batching.
+export function compatibleCues(cues: Cue[], lines: CachedLine[]) {
+  if (!lines.length) return cues
+  const old = new Map(lines.map((l) => [l.start, l]))
+  return cues.flatMap((c) => {
+    const first = old.get(c.start)
+    if ((first && first.end >= c.end) || !/[!?]/.test(c.text)) return [c]
+    const parts = splitCue(c, sentences(c.text, true))
+    if (parts.length < 2 || !parts.some((part) => old.has(part.start))) return [c]
+    return parts.every((part) => {
+      const saved = old.get(part.start)
+      return (
+        !saved ||
+        (saved.zh &&
+          saved.end === part.end &&
+          saved.cues?.length === 1 &&
+          matches([part], 0, saved.cues))
+      )
+    })
+      ? parts
+      : [c]
+  })
+}
 // Restore whole groups only. Split batches at both edges of every cached range
 // so neither the normal request nor deferTail can translate cached rows.
-export function restore(cues: Cue[], lang: string, saved: CachedLine[]) {
+export function restore(cues: Cue[], lang: string, saved: CachedLine[], plan?: CaptionPlan) {
   const lookup = new Map(saved.map((line) => [line.start, line]))
   const results = new Map<number, Group>()
-  const owner: number[] = []
-  const batches: Batch[] = []
   for (let i = 0; i < cues.length; i++) {
     const line = lookup.get(cues[i].start)
     if (!line?.cues) continue
@@ -77,6 +106,34 @@ export function restore(cues: Cue[], lang: string, saved: CachedLine[]) {
     }
     i = end - 1
   }
+  return { results, ...captionBatches(cues, lang, results, plan) }
+}
+
+type CaptionPlan = {
+  time: number
+  expand: boolean
+  locked?: Map<number, Batch>
+}
+
+// Repartition only untouched gaps after a seek or setting change. Retried and
+// failed batches keep their original boundaries and request budgets.
+export function captionBatches(
+  cues: Cue[],
+  lang: string,
+  results: Map<number, Group>,
+  plan?: CaptionPlan,
+) {
+  const owner: number[] = []
+  const batches: Batch[] = []
+  const time = plan?.time ?? 0
+  let focus = plan ? locate(cues, time) : 0
+  while (
+    focus > 0 &&
+    focus < cues.length &&
+    time - cues[focus - 1].start < 5.5 &&
+    !boundary(cues[focus - 1], cues[focus])
+  )
+    focus--
   let i = 0
   while (i < cues.length) {
     const cached = results.get(i)
@@ -85,14 +142,21 @@ export function restore(cues: Cue[], lang: string, saved: CachedLine[]) {
       for (; i <= cached.last; i++) owner[i] = batches.length
       continue
     }
-    let batch = makeBatch(cues, i, lang, i === 0 ? 10 : 22)
-    const next = batch.rows.find((row) => results.has(row.id))
-    if (next) batch = rangeBatch(cues, i, next.id, lang)
+    let batch = plan?.locked?.get(i)
+    if (!batch) {
+      const distant = plan?.expand && (i < focus || cues[i].start - time >= 60)
+      const limit = i === focus ? 10 : distant ? 60 : i === 0 ? 10 : 22
+      batch = makeBatch(cues, i, lang, limit)
+      const next = batch.rows.find(
+        ({ id }) => results.has(id) || (id > i && (id === focus || plan?.locked?.has(id))),
+      )
+      if (next) batch = rangeBatch(cues, i, next.id, lang)
+    }
     const index = batches.push(batch) - 1
     for (const row of batch.rows) owner[row.id] = index
     i += batch.rows.length
   }
-  return { results, owner, batches }
+  return { owner, batches }
 }
 
 export interface Interval {

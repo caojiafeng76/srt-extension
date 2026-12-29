@@ -249,15 +249,15 @@ for (const stage of ['recognize', 'translate', 'completed'])
     s.wait.dispose()
   })
 
-test('实时识别在自然停顿时暂停，等待和阅读期间保持连接，恢复时清屏', async () => {
+test('实时识别在自然停顿时等待，译文就绪即续播，阅读时保持连接', async () => {
   const s = setup()
   const speech = new Speech(s.media, s.hooks, 'en', s.wait)
   speech.tick()
   await s.frames(1)
   await s.frames(0.7, false)
-  expect(s.video.paused).toBeTrue()
+  expect(s.video.paused).toBeFalse()
   expect(speech.tick().zh).toBe('你好')
-  expect(s.stages).toEqual(['recognize', 'translate', 'ready'])
+  expect(s.stages).toEqual(['recognize', 'translate', undefined])
   s.advance(700)
   expect(speech.tick().zh).toBe('你好')
   expect(s.stop).not.toHaveBeenCalled()
@@ -267,15 +267,14 @@ test('实时识别在自然停顿时暂停，等待和阅读期间保持连接�
   expect(s.video.paused).toBeFalse()
   await s.frames(1)
   await s.frames(0.7, false)
-  expect(s.video.paused).toBeTrue()
+  expect(s.video.paused).toBeFalse()
   expect(s.requests).toEqual(['recognize', 'translate', 'recognize', 'translate'])
-  await s.video.play()
-  expect(speech.tick().zh).toBe('')
+  expect(speech.tick().zh).toBe('你好')
   speech.close()
   s.wait.dispose()
 })
 
-for (const mode of ['live', 'ahead', 'avoid', 'skip']) {
+for (const mode of ['live', 'ahead', 'avoid']) {
   test('同一段语音中的三句话依次显示，保留每句译文和时间 ' + mode, async () => {
     const s = setup()
     const text = ['Open it.', 'Save it.', 'Run it!']
@@ -317,12 +316,7 @@ for (const mode of ['live', 'ahead', 'avoid', 'skip']) {
       const line = reader.tick()
       expect(line.original).toBe(text[i])
       expect(line.zh).toBe(mode === 'avoid' ? '' : zh[i])
-      expect(s.video.paused).toBe(mode !== 'ahead')
-      if (mode === 'skip') {
-        await s.video.play()
-        expect(reader.tick().original).toBe('')
-        break
-      }
+      expect(s.video.paused).toBeFalse()
       s.advance(1010)
     }
     if (mode !== 'ahead') {
@@ -361,18 +355,18 @@ test('识别到静音或噪声但没有文本时，立即放行', async () => {
   s.wait.dispose()
 })
 
-test('B 站连续说话到分段上限时也等待本段译文，读完后继续播放', async () => {
+test('连续说话满六秒就提交，但不打断播放', async () => {
   const s = setup()
-  const speech = new Speech(s.media, { ...s.hooks, pauseAtLimit: true }, 'en', s.wait)
+  const speech = new Speech(s.media, s.hooks, 'en', s.wait)
   speech.tick()
   s.video.duration = 60
   await s.frames(5)
   expect(s.video.paused).toBeFalse()
   expect(s.requests).toHaveLength(0)
   await s.frames(1)
-  expect(s.video.paused).toBeTrue()
+  expect(s.video.paused).toBeFalse()
   expect(speech.tick().zh).toBe('你好')
-  s.advance(1100)
+  s.advance(6010)
   expect(speech.tick().zh).toBe('')
   expect(s.video.paused).toBeFalse()
   speech.close()
@@ -425,7 +419,7 @@ test('YouTube 六秒硬切和用户自己暂停均不触发同步等待', async 
   s.wait.dispose()
 })
 
-test('手动跳过上一段后，正在等待的下一段即使排队超过 12 秒也会完成翻译', async () => {
+test('手动跳过上一段后，下一段在五秒内独立等待和恢复', async () => {
   const s = setup()
   const held = Promise.withResolvers<void>()
   const request = s.hooks.request
@@ -445,7 +439,8 @@ test('手动跳过上一段后，正在等待的下一段即使排队超过 12 �
   await s.video.play()
   await s.frames(1)
   await s.frames(0.7, false)
-  s.advance(15000)
+  s.advance(4500)
+  speech.tick()
   expect(s.wait.holding).toBeTrue()
   expect(s.video.paused).toBeTrue()
   held.resolve()
@@ -709,7 +704,35 @@ test('连续切段不能让尚未返回的上一段失效，按顺序缓存和�
   s.wait.dispose()
 })
 
-test('实时语音先读正常句，再等可疑句校对，暂停时不会耗尽阅读时长', async () => {
+test('实时校对耗时超过单句显示时长，结束时立即恢复并保留字幕', async () => {
+  const s = setup()
+  let pending = true
+  const speech = new Speech(
+    s.media,
+    {
+      ...s.hooks,
+      request: async (m: any) =>
+        m.type === 'recognize' ? { text: 'Ready.' } : { groups: [{ zh: '就绪。' }] },
+      pending: () => pending,
+    },
+    'en',
+    s.wait,
+  )
+  speech.tick()
+  await s.frames(1)
+  await s.frames(0.7, false)
+  expect(s.wait.holding).toBeTrue()
+  s.advance(2600)
+  pending = false
+  expect(speech.tick().zh).toBe('就绪。')
+  expect(s.video.paused).toBeFalse()
+  s.advance(1100)
+  expect(speech.tick().zh).toBe('')
+  speech.close()
+  s.wait.dispose()
+})
+
+test('实时语音首句译好就继续，次句校对不能再暂停', async () => {
   const s = setup()
   let pending: CachedLine | undefined
   const speech = new Speech(
@@ -732,18 +755,15 @@ test('实时语音先读正常句，再等可疑句校对，暂停时不会耗�
   await s.frames(1)
   await s.frames(0.7, false)
   expect(speech.tick().zh).toBe('就绪。')
-  expect(s.stages.at(-1)).toBe('ready')
+  expect(s.video.paused).toBeFalse()
   s.advance(1100)
   expect(speech.tick().subject).toBe(pending!)
-  expect(s.stages.at(-1)).toBe('review')
-  s.advance(12000)
-  expect(speech.tick().subject).toBe(pending!)
-  expect(s.video.paused).toBeTrue()
+  expect(s.wait.holding).toBeFalse()
   pending!.zh = '不要提交。'
   pending = undefined
   expect(speech.tick().zh).toBe('不要提交。')
-  expect(s.stages.at(-1)).toBe('ready')
-  s.advance(1100)
+  expect(s.stages.at(-1)).toBeUndefined()
+  s.advance(3100)
   speech.tick()
   expect(s.video.paused).toBeFalse()
   speech.close()
@@ -797,7 +817,8 @@ test('第 12 秒预读耗尽转实时，持续讲话时 6 秒后即提交，未�
   s.advance(2000)
   expect(ahead.tick().zh).toBe('你好')
   await settle()
-  expect(modes).toEqual([true])
+  expect(modes).toEqual([true, false])
+  expect(ahead.tick().zh).toBe('你好')
   s.advance(4100)
   ahead.tick()
   await settle()
@@ -806,26 +827,87 @@ test('第 12 秒预读耗尽转实时，持续讲话时 6 秒后即提交，未�
   s.wait.dispose()
 })
 
-test('B 站 6 秒同步等待手动跳过后，下一段仍能独立暂停和恢复', async () => {
+test('连续讲话不暂停，遇到自然停顿限时五秒，晚到结果缓存但不打断新对白', async () => {
   const s = setup()
-  const live = new Speech(s.media, { ...s.hooks, pauseAtLimit: true }, 'en', s.wait)
+  const hold = Promise.withResolvers<void>()
+  const saved: CachedLine[] = []
+  let calls = 0
+  const live = new Speech(
+    s.media,
+    {
+      ...s.hooks,
+      save: (line) => saved.push(line),
+      request: async (msg: any) => {
+        if (msg.type === 'translate' && ++calls === 3) await hold.promise
+        return s.hooks.request(msg)
+      },
+    },
+    'en',
+    s.wait,
+  )
   live.tick()
-  await s.frames(6)
+  for (let i = 0; i < 2; i++) {
+    await s.frames(6)
+    expect(s.stages).toEqual([])
+    s.advance(6100)
+    live.tick()
+  }
+  await s.frames(3)
+  await s.frames(0.3, false)
   expect(s.video.paused).toBeTrue()
-  await s.video.play()
-  expect(live.tick().zh).toBe('')
-  await s.frames(6)
-  expect(s.video.paused).toBeTrue()
-  expect(live.tick().zh).toBe('你好')
-  s.advance(1100)
+  s.advance(4999)
   live.tick()
+  expect(s.video.paused).toBeTrue()
+  s.advance(1)
+  expect(live.tick().original).toBe('Hello')
   expect(s.video.paused).toBeFalse()
-  expect(s.requests).toEqual(['recognize', 'translate', 'recognize', 'translate'])
+  await s.frames(1)
+  hold.resolve()
+  await settle()
+  expect(live.tick().zh).toBe('')
+  expect(saved).toHaveLength(3)
+  expect(s.video.paused).toBeFalse()
   live.close()
   s.wait.dispose()
 })
 
-test('B 站起播等待跨越首句缓存和中间缺口，仅补识别两秒', async () => {
+test('实时翻译一段网络失败不阻断下一段，也不把失败写入缓存', async () => {
+  const s = setup()
+  const saved: CachedLine[] = []
+  let fail = true
+  const live = new Speech(
+    s.media,
+    {
+      ...s.hooks,
+      save: (line) => saved.push(line),
+      request: async (m: any) => {
+        if (m.type === 'translate' && fail) {
+          fail = false
+          return { error: 'network' }
+        }
+        return s.hooks.request(m)
+      },
+    },
+    'en',
+    s.wait,
+  )
+  live.tick()
+  await s.frames(1)
+  await s.frames(0.7, false)
+  expect(s.video.paused).toBeFalse()
+  expect(live.tick().original).toBe('Hello')
+  expect(saved).toHaveLength(0)
+  s.advance(1500)
+  await s.frames(1)
+  await s.frames(0.7, false)
+  expect(live.tick().zh).toBe('你好')
+  expect(saved).toHaveLength(1)
+  expect(s.error).not.toHaveBeenCalled()
+  live.close()
+  s.wait.dispose()
+})
+
+test('B 站起播命中首句缓存就播放，后台仅补识别两秒', async () => {
   const s = setup()
   s.video.currentTime = 20
   s.video.playbackRate = 2
@@ -858,10 +940,10 @@ test('B 站起播等待跨越首句缓存和中间缺口，仅补识别两秒', 
     await settle()
   }
   expect(sizes).toEqual([2])
-  expect(s.wait.holding).toBeTrue()
+  expect(s.wait.holding).toBeFalse()
   s.advance(4500)
   ahead.tick()
-  expect(s.video.paused).toBeTrue()
+  expect(s.video.paused).toBeFalse()
   hold.resolve()
   await settle()
   ahead.tick()

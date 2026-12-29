@@ -1,3 +1,4 @@
+import { CallBudget, RateError } from './schedule'
 import { cacheCommand } from './cacheStore'
 import {
   authorization,
@@ -15,15 +16,25 @@ import { contextMinutes, readHints } from './context'
 import { summarize, translate } from './translation'
 import { openAIPermission, service } from './providers'
 import { type Track, type Batch, isChinese } from './core'
-import { readFonts } from './fonts'
+import { mergeStyle, readFonts } from './fonts'
 import { recognize } from './asr'
 import { encodedAudioLimit } from './audio'
 
 const local = chrome.storage.local,
   session = chrome.storage.session
 const restricted = local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
-type Job = { token: string; controller: AbortController; speech: boolean }
+type Job = {
+  token: string
+  reviewId?: string
+  captionId?: string
+  controller: AbortController
+  speech: boolean
+  background?: boolean
+}
 const jobs = new Map<number, Job>()
+// A released caption batch can finish without owning the foreground slot.
+let deferred: { tab: number; job: Job } | undefined
+const cooldown = new Map<string, number>()
 const supplements = new Map<number, Job>()
 // Text-only checks may run alongside prefetch and must never abort it.
 const checks = new Map<number, Set<Job>>()
@@ -37,6 +48,7 @@ function stopSummary(id: number) {
 }
 function cancel(id: number) {
   stopChecks(id)
+  if (deferred?.tab === id) deferred.job.controller.abort()
   supplements.get(id)?.controller.abort()
   supplements.delete(id)
   jobs.get(id)?.controller.abort()
@@ -79,6 +91,8 @@ async function broadcast(message: object) {
 }
 function restart() {
   cancelVision()
+  deferred?.job.controller.abort()
+  cooldown.clear()
   for (const id of checks.keys()) stopChecks(id)
   for (const id of supplements.keys()) cancel(id)
   for (const id of jobs.keys()) cancel(id)
@@ -106,10 +120,26 @@ chrome.storage.onChanged.addListener((changes, area) => {
     return
   }
   if (area !== 'local') return
+  if (changes.mode) void broadcast({ type: 'mode', mode: changes.mode.newValue ?? 'zh' })
+  if (changes.fonts) void broadcast({ type: 'fonts', fonts: readFonts(changes.fonts.newValue) })
+  if (changes.smartCache)
+    void broadcast({ type: 'cacheSetting', enabled: changes.smartCache.newValue !== false })
+  if (changes.smartReview) {
+    const enabled = changes.smartReview.newValue !== false
+    if (!enabled)
+      for (const set of checks.values())
+        for (const job of set) if (job.background) job.controller.abort()
+    void broadcast({
+      type: 'reviewSetting',
+      enabled,
+      revision: changes.reviewRevision?.newValue ?? '',
+    })
+  }
   if (Object.keys(changes).some((k) => k.startsWith('visionGrant:')) || changes.visionLimit) {
     cancelVision()
     void broadcast({ type: 'visionChanged' })
   }
+  if (changes.openaiModel || changes.context) deferred?.job.controller.abort()
   if (changes.openaiModel || changes.asr) cancelVision()
   if (changes.openaiModel || changes.asr || changes.context)
     for (const id of checks.keys()) stopChecks(id)
@@ -150,7 +180,6 @@ chrome.storage.onChanged.addListener((changes, area) => {
         for (const [id, job] of summaries) if (job.speech) stopSummary(id)
       void broadcast({ type: 'asrSetting', enabled: changes.asr.newValue !== false })
     }
-    if (changes.fonts) void broadcast({ type: 'fonts', fonts: readFonts(changes.fonts.newValue) })
   }
 })
 void cacheCommand({ type: 'prune' }).catch(() => {})
@@ -195,19 +224,29 @@ async function slot<T>(run: () => Promise<T>, low = false, signal?: AbortSignal)
     dispatch()
   }
 }
+let styleWrites = Promise.resolve()
 async function handle(m: any, sender: chrome.runtime.MessageSender) {
   await restricted
-  if (m.type === 'biliPermission' && sender.url === chrome.runtime.getURL('popup.html')) {
+  const settingsPage =
+    sender.id === chrome.runtime.id &&
+    (sender.url === chrome.runtime.getURL('popup.html') ||
+      sender.url === chrome.runtime.getURL('options.html'))
+  if (m.type === 'updateStyle' && settingsPage) {
+    // Serialize read/modify/write across the popup and any open options tabs.
+    const write = styleWrites.then(async () => {
+      const { fonts } = await local.get('fonts')
+      await local.set({ fonts: mergeStyle(fonts, m.change) })
+    })
+    styleWrites = write.catch(() => {})
+    await write
+    return {}
+  }
+  if (m.type === 'biliPermission' && settingsPage) {
     await updateBili()
     return {}
   }
   if (m.type === 'cacheClear') {
-    if (
-      sender.id !== chrome.runtime.id ||
-      sender.url !== chrome.runtime.getURL('popup.html') ||
-      (m.id !== undefined && !validId(m.id))
-    )
-      throw Error('read')
+    if (!settingsPage || (m.id !== undefined && !validId(m.id))) throw Error('read')
     const result = await cacheCommand(m)
     await broadcast({ type: 'cacheCleared', id: m.id })
     return result
@@ -231,8 +270,15 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
     if (summaries.get(tabId)?.token === m.token) stopSummary(tabId)
     return {}
   }
+  if (m.type === 'stopCaption') {
+    const job = jobs.get(tabId)
+    if (job?.captionId && job.token === m.token && job.captionId === m.captionId)
+      job.controller.abort()
+    return {}
+  }
   if (m.type === 'stop') {
     stopChecks(tabId, m.token)
+    if (deferred?.tab === tabId && deferred.job.token === m.token) deferred.job.controller.abort()
     if (jobs.get(tabId)?.token === m.token || supplements.get(tabId)?.token === m.token)
       cancel(tabId)
     return {}
@@ -253,6 +299,10 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
     'context',
     'contextMinutes',
     'contextNotified',
+    'smartReview',
+    'smartCache',
+    'reviewRevision',
+    'reviewNotified',
     'asr',
     'sync',
   ])
@@ -276,6 +326,10 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
       context: pref.context !== false,
       contextMinutes: contextMinutes(pref.contextMinutes),
       notified: pref.contextNotified === true,
+      smartReview: pref.smartReview !== false,
+      smartCache: pref.smartCache !== false,
+      reviewRevision: pref.reviewRevision ?? '',
+      reviewNotified: pref.reviewNotified === true,
       model,
       keySet: !!key && permitted,
       mode: pref.mode ?? 'zh',
@@ -367,6 +421,10 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
     return authorization(tabId, m)
   }
   if (m.type === 'vision') return review(tabId, m, model, key, slot, () => source(''))
+  if (m.type === 'reviewNotified') {
+    await local.set({ reviewNotified: true })
+    return {}
+  }
   if (m.type === 'contextNotified') {
     await local.set({ contextNotified: true })
     return {}
@@ -393,6 +451,9 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
     })
     return result[0]?.result ?? {}
   }
+  const background = m.type === 'translate' && m.review === true && m.technical !== true
+  const prefetch = m.type === 'translate' && !!m.captionId && m.prefetch === true
+  if (background && pref.smartReview === false) throw Error('stale')
   const audio = m.type === 'recognize'
   const summary = m.type === 'summary'
   if (!audio && !summary && m.type !== 'translate') throw Error('read')
@@ -429,7 +490,25 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
         playbackId((await chrome.tabs.get(tabId!)).url || 'about:blank') !== m.id)
     )
       throw Error('stale')
-    const latest = await local.get(['provider', field, 'revision', 'asr', 'context', 'openaiModel'])
+    const latest = await local.get([
+      'provider',
+      field,
+      'revision',
+      'asr',
+      'context',
+      'openaiModel',
+      'smartReview',
+      'smartCache',
+    ])
+    if (
+      prefetch &&
+      (service(latest).model !== m.model ||
+        (!m.whole && latest.smartCache === false) ||
+        (!bili && playbackId((await chrome.tabs.get(tabId!)).url || '') !== m.id))
+    )
+      throw Error('stale')
+    if (background && (latest.smartReview === false || service(latest).model !== model))
+      throw Error('stale')
     if ((latest.context !== false) !== enabled || (summary && service(latest).model !== model))
       throw Error('stale')
     if (
@@ -446,11 +525,32 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
     const fatal = (await session.get(fatalKey))[fatalKey]
     if (fatal === 'auth' || fatal === 'funds') throw Error(fatal)
     await checkAccess()
+    // The video URL can stay the same across a reload, seek or manual stop
+    // while a low-priority request is waiting for its slot.
+    if (prefetch) {
+      const active = await chrome.tabs
+        .sendMessage(tabId!, {
+          type: 'captionCheck',
+          token: m.token,
+          captionId: m.captionId,
+        })
+        .catch(() => false)
+      if (active !== true) throw Error('stale')
+    }
     signal.throwIfAborted()
   }
   await checkAccess()
-  const job = { token: m.token, controller: new AbortController(), speech }
+  const job: Job = {
+    captionId: !speech && !summary ? m.captionId : undefined,
+    token: m.token,
+    controller: new AbortController(),
+    speech,
+    background,
+  }
   const signal = job.controller.signal
+  const checkRate = () => {
+    if ((cooldown.get(provider) ?? 0) > Date.now()) throw Error('rate')
+  }
   if (summary) {
     stopSummary(tabId)
     summaries.set(tabId, job)
@@ -467,7 +567,11 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
         )
           return {}
         signal.throwIfAborted()
-        const data = await summarize(m.input, key, signal, model)
+        checkRate()
+        const data = await summarize(m.input, key, signal, model).catch((error) => {
+          if (error instanceof RateError) cooldown.set(provider, error.until)
+          throw error
+        })
         return { data }
       }, true)
     } finally {
@@ -477,13 +581,26 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
   const queue = bili && m.supplement && speech && !audio ? supplements : jobs
   const independent = !audio && (m.manual === true || m.review === true)
   if (independent) {
+    if (m.review && m.reviewId) {
+      // A second tab can load the stored draft before the first tab's check finishes.
+      for (const active of checks.values())
+        for (const other of active)
+          if (!other.controller.signal.aborted && other.reviewId === m.reviewId)
+            throw Error('stale')
+      job.reviewId = m.reviewId
+    }
     const set = checks.get(tabId) ?? new Set<Job>()
     set.add(job)
     checks.set(tabId, set)
   } else {
-    queue.get(tabId)?.controller.abort()
+    const previous = queue.get(tabId)
+    if (previous?.captionId && previous.token === m.token && previous.captionId === m.continueId) {
+      deferred?.job.controller.abort()
+      deferred = { tab: tabId, job: previous }
+    } else previous?.controller.abort()
     queue.set(tabId, job)
   }
+  const budget = new CallBudget(m.remaining)
   try {
     if (audio)
       return await slot(async () => {
@@ -496,8 +613,9 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
           !meta.canListen ||
           meta.audioSource !== m.audioTrack
         )
-          throw Error('recheck')
+          throw Error(meta.error === 'biliLogin' ? 'biliLogin' : 'recheck')
         await beforeSend()
+        checkRate()
         const text = await recognize(m.pcm, key, signal, provider, context)
         signal.throwIfAborted()
         if (bili && m.probe) {
@@ -507,33 +625,62 @@ async function handle(m: any, sender: chrome.runtime.MessageSender) {
         }
         return { text }
       })
-    return await slot(async () => {
-      signal.throwIfAborted()
-      await beforeSend()
-      if (bili) {
-        const meta = await source('')
-        if (
-          meta.error ||
-          meta.audioSource !== m.audioTrack ||
-          (speech ? !meta.canListen : !meta.tracks?.some((t) => t.id === m.track))
-        )
-          throw Error('stale')
+    return await slot(
+      async () => {
         signal.throwIfAborted()
-      }
-      const groups = await translate(batch, key, signal, m.previous, model, context, speech, {
-        technical: m.technical === true,
-        review: m.review === true,
-        manual: m.manual === true,
-      })
-      signal.throwIfAborted()
-      return { groups }
-    })
+        await beforeSend()
+        if (bili) {
+          const meta = await source('')
+          if (meta.error === 'biliLogin') throw Error('biliLogin')
+          if (
+            meta.error ||
+            meta.audioSource !== m.audioTrack ||
+            (speech ? !meta.canListen : !meta.tracks?.some((t) => t.id === m.track))
+          ) {
+            if (biliMetadata.get(tabId)?.id === m.id) biliMetadata.delete(tabId)
+            throw Error('recheck')
+          }
+          signal.throwIfAborted()
+        }
+        const groups = await translate(batch, key, signal, m.previous, model, context, speech, {
+          beforeCall() {
+            checkRate()
+            budget.consume()
+          },
+          technical: m.technical === true,
+          review: m.review === true,
+          manual: m.manual === true,
+        })
+        signal.throwIfAborted()
+        return { groups, calls: budget.calls }
+      },
+      background || prefetch,
+      signal,
+    )
   } catch (err) {
     if (signal.aborted) throw Error('stale')
+    if (err instanceof RateError)
+      cooldown.set(provider, Math.max(cooldown.get(provider) ?? 0, err.until))
+    else if (
+      err instanceof Error &&
+      err.message === 'rate' &&
+      (cooldown.get(provider) ?? 0) <= Date.now()
+    )
+      cooldown.set(provider, Date.now() + 12000)
     if (err instanceof Error && ['auth', 'funds'].includes(err.message))
       await session.set({ [fatalKey]: err.message })
+    if (
+      err instanceof Error &&
+      ['rate', 'network', 'recheck', 'biliLogin', 'format'].includes(err.message)
+    )
+      return {
+        error: err.message,
+        calls: budget.calls,
+        retryAt: err.message === 'rate' ? cooldown.get(provider) : undefined,
+      }
     throw err
   } finally {
+    if (deferred?.job === job) deferred = undefined
     if (independent) {
       const set = checks.get(tabId)
       set?.delete(job)

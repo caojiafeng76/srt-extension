@@ -1,6 +1,7 @@
 import type { VideoHints } from './context'
 import { openAIOrigin } from './providers'
 import { openAIError } from './openai'
+import { RateError } from './schedule'
 import { wave } from './audio'
 
 export async function recognize(
@@ -42,14 +43,24 @@ export async function recognize(
   } catch {
     throw Error('network')
   }
-  if (!response.ok && openAI) throw Error(await openAIError(response, true))
+  if (!response.ok && openAI) {
+    const code = await openAIError(response, true)
+    if (code === 'rate') throw new RateError(response)
+    throw Error(code)
+  }
+  if (response.status === 429) throw new RateError(response)
   if (!response.ok)
     throw Error(
       (
-        { 400: 'audio', 401: 'auth', 402: 'funds', 413: 'audio', 429: 'rate' } as Record<
-          number,
-          string
-        >
+        {
+          400: 'audio',
+          401: 'auth',
+          402: 'funds',
+          403: 'speechModel',
+          404: 'speechModel',
+          413: 'audio',
+          422: 'audio',
+        } as Record<number, string>
       )[response.status] || 'network',
     )
   const data = await response.json().catch(() => null)

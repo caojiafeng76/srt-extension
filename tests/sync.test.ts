@@ -1,5 +1,5 @@
 import { StartupPosition } from '../src/startup'
-import { test, expect } from 'bun:test'
+import { test, expect, spyOn } from 'bun:test'
 import { SubtitleWait } from '../src/wait'
 import { clusterInfo } from '../src/webm'
 import { splitAhead } from '../src/ahead'
@@ -36,15 +36,56 @@ test('等待进度只在步骤改变时更新，跳过、切换视频和关闭�
   wait.progress('retry')
   wait.progress('translate')
   await media.play()
-  wait.reading()
+  expect(wait.bypassed('startup')).toBeTrue()
+  expect(wait.expired('startup')).toBeFalse()
+  wait.progress('review')
   wait.progress('translate')
   expect(stages).toEqual(['captions', 'translate', 'retry', 'translate', undefined])
   wait.begin('next', 'recognize')
   wait.reset()
-  wait.progress('ready')
+  wait.progress('retry')
   wait.begin('last', 'original')
   wait.dispose()
   expect(stages.slice(-4)).toEqual(['recognize', undefined, 'original', undefined])
+})
+
+test('翻译、重试、校对和移交沿用首次暂停的五秒期限', () => {
+  let now = 0
+  const clock = spyOn(performance, 'now').mockImplementation(() => now)
+  const { media, wait } = player()
+  const next = new SubtitleWait(
+    media as unknown as HTMLVideoElement,
+    () => true,
+    () => {},
+  )
+  try {
+    wait.begin('startup', 'source')
+    now = 1000
+    wait.progress('translate')
+    now = 3000
+    wait.progress('retry')
+    expect(next.inherit(wait)).toBeTrue()
+    next.bindStartup('caption:0')
+    next.progress('review')
+    now = 4999
+    next.expire()
+    expect(media.paused).toBeTrue()
+    now = 5000
+    next.expire()
+    expect(media.paused).toBeFalse()
+    expect(next.expired('caption:0')).toBeTrue()
+    expect(next.begin('caption:0')).toBeFalse()
+    expect(next.begin('caption:1')).toBeTrue()
+    next.finish()
+    media.pause()
+    now = 20000
+    next.expire()
+    expect(media.paused).toBeTrue()
+  } finally {
+    next.dispose()
+    wait.dispose()
+    clock.mockRestore()
+  }
 })
 
 test('只在开始和拖动后等一次，译文就绪立即恢复', () => {
